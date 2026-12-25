@@ -2,8 +2,174 @@
 //! Error/protection translation follows XNU bsd/kern/kern_mman.c:mprotect.
 use super::abi::{Errno, KernReturn, ARM64_PAGE_MASK};
 use super::{Process, TrapFrame};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE_MASK: u64 = ARM64_PAGE_MASK; // Current iOS ARM64 guest uses 16 KiB pages.
+const HOST_PAGE_SIZE: u64 = 4096;
+const HOST_PAGE_MASK: u64 = HOST_PAGE_SIZE - 1;
+
+// Darwin <sys/mman.h> madvise(2) advice codes.
+const DARWIN_MADV_DONTNEED: u32 = 4;
+const DARWIN_MADV_FREE: u32 = 5;
+const DARWIN_MADV_FREE_REUSABLE: u32 = 7;
+const DARWIN_MADV_PAGEOUT: u32 = 10;
+
+// Minimum span sizes for forwarding advisory reclaim hints to the host kernel.
+// Small ranges (< 64 KiB) are skipped to avoid mmap_lock churn on hot allocator paths;
+// medium ranges (64..256 KiB) use MADV_FREE (lazyfree, zero re-fault if reused);
+// large ranges (>= 256 KiB) follow successful MADV_FREE with MADV_DONTNEED to drop
+// VmRSS/PSS immediately below HarmonyOS's RSS threshold.
+const MADVISE_RECLAIM_MIN_BYTES: u64 = 64 * 1024;
+const MADVISE_DONTNEED_MIN_BYTES: usize = 256 * 1024;
+
+static MADVISE_FREE_CALLS: AtomicU64 = AtomicU64::new(0);
+static MADVISE_DONTNEED_CALLS: AtomicU64 = AtomicU64::new(0);
+static MADVISE_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn log_madvise_err_once(msg: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        extern "C" {
+            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+        }
+        if let Ok(cs) = std::ffi::CString::new(msg) {
+            unsafe {
+                hm_hw_log_str(cs.as_ptr());
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        eprintln!("{msg}");
+    }
+}
+
+/// Shrink `[address, address + length)` inward to host 4 KiB page boundaries so
+/// `madvise` can never affect bytes outside the caller-specified guest range.
+#[inline]
+pub(crate) fn inward_host_page_range(address: u64, length: u64) -> Option<(u64, usize)> {
+    if address == 0 || length < HOST_PAGE_SIZE {
+        return None;
+    }
+    let start = address.checked_add(HOST_PAGE_MASK)? & !HOST_PAGE_MASK;
+    let end = address.checked_add(length)? & !HOST_PAGE_MASK;
+    if end <= start {
+        return None;
+    }
+    let span = usize::try_from(end - start).ok()?;
+    Some((start, span))
+}
+
+/// Apply a Darwin `madvise(2)` hint onto a validated, writable, non-cache guest
+/// memory range on the host OS.
+///
+/// # Safety
+/// The caller MUST have verified that `[address, address + length)` belongs to
+/// guest-owned writable memory outside signed cache/bootstrap/AOT code regions.
+#[no_mangle]
+pub unsafe extern "C" fn hm_darwin_madvise_host(address: u64, length: u64, advice: u32) -> i32 {
+    if length < MADVISE_RECLAIM_MIN_BYTES {
+        return 0;
+    }
+    if !matches!(
+        advice,
+        DARWIN_MADV_DONTNEED | DARWIN_MADV_FREE | DARWIN_MADV_FREE_REUSABLE | DARWIN_MADV_PAGEOUT
+    ) {
+        return 0;
+    }
+    let Some((aligned_start, aligned_len)) = inward_host_page_range(address, length) else {
+        return 0;
+    };
+    if (aligned_len as u64) < MADVISE_RECLAIM_MIN_BYTES {
+        return 0;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const LINUX_MADV_DONTNEED: libc::c_int = 4;
+        const LINUX_MADV_FREE: libc::c_int = 8;
+        const LINUX_MADV_COLD: libc::c_int = 20;
+        const LINUX_MADV_PAGEOUT: libc::c_int = 21;
+
+        let ptr = aligned_start as *mut libc::c_void;
+        match advice {
+            DARWIN_MADV_FREE | DARWIN_MADV_FREE_REUSABLE => {
+                // On Linux, MADV_FREE strictly validates `vma_is_anonymous(vma)`
+                // inside mm/madvise.c and returns EINVAL on file-backed, MAP_SHARED,
+                // memfd, or dma-buf/IOSurface mappings. Only when MADV_FREE succeeds
+                // do we know the entire range is pure MAP_PRIVATE | MAP_ANONYMOUS.
+                if libc::madvise(ptr, aligned_len, LINUX_MADV_FREE) == 0 {
+                    MADVISE_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    MADVISE_RECLAIMED_BYTES.fetch_add(aligned_len as u64, Ordering::Relaxed);
+                    if aligned_len >= MADVISE_DONTNEED_MIN_BYTES
+                        && libc::madvise(ptr, aligned_len, LINUX_MADV_DONTNEED) != 0
+                    {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if !matches!(err, libc::EINVAL | libc::ENOSYS | libc::EAGAIN) {
+                            static LOGGED_DN_ERR: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !LOGGED_DN_ERR.swap(true, Ordering::Relaxed) {
+                                log_madvise_err_once(&format!(
+                                    "[MEM] madvise(MADV_DONTNEED) unexpected errno={err} addr={aligned_start:#x} len={aligned_len:#x}"
+                                ));
+                            }
+                        }
+                    } else if aligned_len >= MADVISE_DONTNEED_MIN_BYTES {
+                        MADVISE_DONTNEED_CALLS.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if !matches!(err, libc::EINVAL | libc::ENOSYS | libc::EAGAIN) {
+                        static LOGGED_FREE_ERR: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_FREE_ERR.swap(true, Ordering::Relaxed) {
+                            log_madvise_err_once(&format!(
+                                "[MEM] madvise(MADV_FREE) unexpected errno={err} addr={aligned_start:#x} len={aligned_len:#x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            // Darwin MADV_DONTNEED is non-destructive (keeps dirty anon contents),
+            // so map it to Linux MADV_COLD (never Linux MADV_DONTNEED).
+            DARWIN_MADV_DONTNEED => {
+                if libc::madvise(ptr, aligned_len, LINUX_MADV_COLD) != 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if !matches!(err, libc::EINVAL | libc::ENOSYS | libc::EAGAIN) {
+                        static LOGGED_COLD_ERR: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_COLD_ERR.swap(true, Ordering::Relaxed) {
+                            log_madvise_err_once(&format!(
+                                "[MEM] madvise(MADV_COLD) unexpected errno={err} addr={aligned_start:#x} len={aligned_len:#x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            DARWIN_MADV_PAGEOUT => {
+                if libc::madvise(ptr, aligned_len, LINUX_MADV_PAGEOUT) != 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if !matches!(err, libc::EINVAL | libc::ENOSYS | libc::EAGAIN) {
+                        static LOGGED_PO_ERR: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_PO_ERR.swap(true, Ordering::Relaxed) {
+                            log_madvise_err_once(&format!(
+                                "[MEM] madvise(MADV_PAGEOUT) unexpected errno={err} addr={aligned_start:#x} len={aligned_len:#x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (aligned_start, aligned_len);
+    }
+    0
+}
 
 pub(super) fn protect(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let address = frame.arguments[0];
@@ -18,11 +184,11 @@ pub(super) fn protect(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(Errno::Enomem.code());
     }
     // XNU masks other bits away. TRUSTED and STRIP_READ have distinct code
-    // signing / execute-only semantics; keep them explicit unsupported calls
-    // until this compatibility kernel can implement those semantics.
+    // signing / execute-only semantics; return ENOTSUP explicitly rather than
+    // falling through to complete_unsupported (ENOSYS).
     let mut protection = frame.arguments[2] as u32 & 0xa7;
     if protection & 0xa0 != 0 {
-        return None;
+        return Some(Errno::Enotsup.code());
     }
     // The BSD interface adds read permission for write or execute requests.
     if protection & 6 != 0 {
@@ -46,6 +212,7 @@ const MAP_PRIVATE: u32 = 0x0002;
 const MAP_FIXED: u32 = 0x0010;
 const MAP_NORESERVE: u32 = 0x0040;
 const MAP_NOCACHE: u32 = 0x0400;
+const MAP_JIT: u32 = 0x0800;
 const MAP_ANON: u32 = 0x1000;
 const MAP_RESILIENT_CODESIGN: u32 = 0x2000;
 const MAP_RESILIENT_MEDIA: u32 = 0x4000;
@@ -89,6 +256,9 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     }
     if protection & !7 != 0 {
         return Some(Err(Errno::Einval.code()));
+    }
+    if flags & MAP_JIT != 0 {
+        return Some(Err(Errno::Enotsup.code()));
     }
     if protection & 4 != 0 || flags & MAP_FIXED != 0 {
         // Non-executable anonymous MAP_FIXED (e.g. Boehm GC GC_unmap/GC_remap
@@ -356,13 +526,13 @@ mod tests {
     }
 
     #[test]
-    fn code_signing_and_execute_only_requests_remain_explicitly_unsupported() {
+    fn code_signing_and_execute_only_requests_return_enotsup() {
         let mut host = Host::default();
         let process = process(&mut host);
         for protection in [0x20, 0x25, 0x84] {
             let mut frame = frame(0x4000, 0x4000, protection);
-            assert!(!process.dispatch(&mut frame));
-            assert_eq!(frame.result, [78, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result, [Errno::Enotsup.code() as u64, 0]);
         }
         assert_eq!(host.calls, 0);
         let mut frame = frame(0x4000, 0x4000, 0x41);
@@ -688,5 +858,20 @@ mod tests {
             assert_eq!(frame.result, [error, 0]);
             assert_ne!(frame.nzcv & super::super::CARRY, 0);
         }
+    }
+
+    #[test]
+    fn inward_host_page_range_shrinks_unaligned_spans_safely() {
+        assert_eq!(inward_host_page_range(0, 0x10000), None);
+        assert_eq!(inward_host_page_range(0x1000, 0x0fff), None);
+        assert_eq!(inward_host_page_range(0x1000, 0x10000), Some((0x1000, 0x10000)));
+        // Unaligned start/end shrink inward so neighboring bytes are never touched.
+        assert_eq!(inward_host_page_range(0x1001, 0x3000), Some((0x2000, 0x2000)));
+        assert_eq!(inward_host_page_range(0x1800, 0x1000), None);
+        assert_eq!(inward_host_page_range(u64::MAX - 0x100, 0x2000), None);
+        // Advisory no-ops and small spans always succeed cleanly.
+        assert_eq!(unsafe { hm_darwin_madvise_host(0, 0x100000, DARWIN_MADV_FREE) }, 0);
+        assert_eq!(unsafe { hm_darwin_madvise_host(0x10000, 0x4000, DARWIN_MADV_FREE) }, 0);
+        assert_eq!(unsafe { hm_darwin_madvise_host(0x10000, 0x100000, 0) }, 0);
     }
 }

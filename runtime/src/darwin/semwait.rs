@@ -14,9 +14,7 @@ const EINVAL: u32 = 22;
 const ETIMEDOUT: u32 = 60;
 
 fn post(pending: &std::sync::atomic::AtomicU32) {
-    let _ = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-        (value == 0).then_some(1)
-    });
+    let _ = pending.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
 }
 
 /// Coalesce timer-originated signals and wake native receive waiters. The
@@ -29,29 +27,35 @@ pub(crate) fn notify_signal(process: &Process) {
 }
 
 pub(super) fn consume_signal(process: &Process) -> bool {
-    process
-        .signal_pending
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-            if pending == 0 {
-                None
-            } else {
-                Some(pending - 1)
-            }
-        })
-        .is_ok()
+    let mut pending = process.signal_pending.load(Ordering::Acquire);
+    while pending != 0 {
+        match process.signal_pending.compare_exchange_weak(
+            pending,
+            pending - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => pending = actual,
+        }
+    }
+    false
 }
 
 fn consume_event(process: &Process) -> bool {
-    process
-        .event_pending
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-            if pending == 0 {
-                None
-            } else {
-                Some(pending - 1)
-            }
-        })
-        .is_ok()
+    let mut pending = process.event_pending.load(Ordering::Acquire);
+    while pending != 0 {
+        match process.event_pending.compare_exchange_weak(
+            pending,
+            pending - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => pending = actual,
+        }
+    }
+    false
 }
 
 /// sigsuspend_nocancel always reports the interrupted-wait result (`EINTR`).

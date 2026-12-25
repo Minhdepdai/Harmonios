@@ -1,21 +1,82 @@
 //! Owned, bounded Mach semaphores. Tokens and FIFO/LIFO grants are real;
 //! the guest gate is released only while waiting for an actual notification.
+//! Each blocked waiter owns a targeted signal condvar (reused via TLS) so
+//! `semaphore_signal` wakes only the exact FIFO/LIFO-granted thread with zero
+//! thundering-herd contention across other semaphores in the process.
 use super::abi::{KernReturn, SyncPolicy, Syscall};
 use super::{Process, TrapFrame};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Condvar, Mutex,
+    atomic::Ordering,
+    Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 256;
 const WAITERS: usize = 32;
-#[derive(Clone, Copy, Default)]
+
+struct WaiterSignal {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WaiterSignal {
+    fn new() -> Self {
+        Self {
+            notified: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn wake(&self) {
+        {
+            let mut flag = self.notified.lock().unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+        }
+        self.cv.notify_one();
+    }
+
+    fn wait(&self, timeout: Option<Duration>) {
+        let guard = self.notified.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
+        }
+        let dur = timeout
+            .map(|d| d.min(Duration::from_millis(250)))
+            .unwrap_or_else(|| Duration::from_millis(250));
+        let _ = self.cv.wait_timeout(guard, dur);
+    }
+}
+
+thread_local! {
+    static TLS_SEM_SIGNAL: RefCell<Option<Arc<WaiterSignal>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn acquire_signal() -> Arc<WaiterSignal> {
+    TLS_SEM_SIGNAL.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if let Some(sig) = cached.as_mut() {
+            if let Some(inner) = Arc::get_mut(sig) {
+                *inner.notified.get_mut().unwrap_or_else(|e| e.into_inner()) = false;
+                return Arc::clone(sig);
+            }
+        }
+        let fresh = Arc::new(WaiterSignal::new());
+        *cached = Some(Arc::clone(&fresh));
+        fresh
+    })
+}
+
+#[derive(Default)]
 struct Waiter {
     id: u64,
     state: u8,
+    signal: Option<Arc<WaiterSignal>>,
 }
-#[derive(Clone, Copy, Default)]
+
 struct Entry {
     name: u32,
     count: u32,
@@ -23,58 +84,68 @@ struct Entry {
     next: u64,
     waiters: [Waiter; WAITERS],
 }
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            name: 0,
+            count: 0,
+            policy: 0,
+            next: 0,
+            waiters: std::array::from_fn(|_| Waiter::default()),
+        }
+    }
+}
+
 struct Pool {
     entries: Vec<Entry>,
+    name_to_idx: HashMap<u32, usize>,
     waits: u64,
     signals: u64,
     last_wait: u32,
     last_signal: u32,
-    signal_epoch: u64,
 }
+
 pub(crate) struct State {
     pool: Mutex<Pool>,
-    cv: Condvar,
-    hwm: AtomicUsize,
 }
+
 impl Default for State {
     fn default() -> Self {
+        let mut entries = Vec::with_capacity(LIMIT);
+        for _ in 0..LIMIT {
+            entries.push(Entry::default());
+        }
         Self {
             pool: Mutex::new(Pool {
-                entries: vec![Entry::default(); LIMIT],
+                entries,
+                name_to_idx: HashMap::new(),
                 waits: 0,
                 signals: 0,
                 last_wait: 0,
                 last_signal: 0,
-                signal_epoch: 0,
             }),
-            cv: Condvar::new(),
-            hwm: AtomicUsize::new(0),
         }
     }
 }
+
 impl State {
     pub(crate) fn notify_all(&self) {
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.signal_epoch = pool.signal_epoch.wrapping_add(1);
-        self.cv.notify_all();
-    }
-
-    fn wait_epoch(&self) -> u64 {
-        self.pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .signal_epoch
-    }
-
-    fn wait_for_signal(&self, observed: u64, timeout: Option<Duration>) {
-        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.signal_epoch != observed {
-            return;
+        let mut to_wake = Vec::new();
+        {
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = &mut *guard;
+            for &idx in pool.name_to_idx.values() {
+                for waiter in &mut pool.entries[idx].waiters {
+                    if let Some(sig) = waiter.signal.take() {
+                        to_wake.push(sig);
+                    }
+                }
+            }
         }
-        let dur = timeout
-            .map(|d| d.min(Duration::from_millis(250)))
-            .unwrap_or_else(|| Duration::from_millis(250));
-        let _ = self.cv.wait_timeout(pool, dur);
+        for sig in to_wake {
+            sig.wake();
+        }
     }
 
     pub(crate) fn create(&self, process: &Process, policy: u32, count: i32) -> Result<u32, u32> {
@@ -100,22 +171,30 @@ impl State {
             policy,
             ..Entry::default()
         };
-        self.hwm.fetch_max(idx + 1, Ordering::Release);
+        pool.name_to_idx.insert(name, idx);
         drop(pool);
         process
             .mach_hub
             .register_semaphore(process, name, count as u32);
         Ok(name)
     }
+
     pub(crate) fn abandon(&self, process: &Process, name: u32) {
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = pool.entries[..hwm].iter_mut().find(|e| e.name == name) {
-            *entry = Entry::default();
-            pool.signal_epoch = pool.signal_epoch.wrapping_add(1);
-            self.cv.notify_all();
+        let mut to_wake = Vec::new();
+        {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = pool.name_to_idx.remove(&name) {
+                for waiter in &mut pool.entries[idx].waiters {
+                    if let Some(sig) = waiter.signal.take() {
+                        to_wake.push(sig);
+                    }
+                }
+                pool.entries[idx] = Entry::default();
+            }
         }
-        drop(pool);
+        for sig in to_wake {
+            sig.wake();
+        }
         process.mach_hub.destroy_semaphore(process.pid, name);
         process.ports.discard_unpublished(name);
     }
@@ -124,18 +203,24 @@ impl State {
         if name == 0 {
             return KernReturn::InvalidArgument.code();
         }
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
+        let mut to_wake = Vec::new();
         let found = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = pool.entries[..hwm].iter_mut().find(|e| e.name == name) {
-                *entry = Entry::default();
-                pool.signal_epoch = pool.signal_epoch.wrapping_add(1);
-                self.cv.notify_all();
+            if let Some(idx) = pool.name_to_idx.remove(&name) {
+                for waiter in &mut pool.entries[idx].waiters {
+                    if let Some(sig) = waiter.signal.take() {
+                        to_wake.push(sig);
+                    }
+                }
+                pool.entries[idx] = Entry::default();
                 true
             } else {
                 false
             }
         };
+        for sig in to_wake {
+            sig.wake();
+        }
         if !found {
             return KernReturn::InvalidArgument.code();
         }
@@ -143,19 +228,19 @@ impl State {
         let _ = process.ports.deallocate(name);
         KernReturn::Success.code()
     }
+
     fn contains(&self, name: u32) -> bool {
         if name == 0 {
             return false;
         }
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
         self.pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries[..hwm]
-            .iter()
-            .any(|e| e.name == name)
+            .name_to_idx
+            .contains_key(&name)
     }
-    fn grant(entry: &mut Entry) -> u32 {
+
+    fn grant(entry: &mut Entry) -> (u32, Option<Arc<WaiterSignal>>) {
         let next = if SyncPolicy::from_raw(entry.policy) == Some(SyncPolicy::Lifo) {
             entry
                 .waiters
@@ -171,101 +256,137 @@ impl State {
         };
         if let Some(waiter) = next {
             waiter.state = 2;
-            KernReturn::Success.code()
+            (KernReturn::Success.code(), waiter.signal.take())
         } else if entry.count < i32::MAX as u32 {
             entry.count += 1;
-            KernReturn::Success.code()
+            (KernReturn::Success.code(), None)
         } else {
-            KernReturn::ResourceShortage.code()
+            (KernReturn::ResourceShortage.code(), None)
         }
     }
+
     pub(super) fn signal(&self, name: u32) -> u32 {
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.signals += 1;
-        pool.last_signal = name;
-        let res = pool.entries[..hwm]
-            .iter_mut()
-            .find(|e| e.name == name)
-            .map_or(KernReturn::InvalidArgument.code(), Self::grant);
-        if res == KernReturn::Success.code() {
-            pool.signal_epoch = pool.signal_epoch.wrapping_add(1);
-            self.cv.notify_all();
+        let (res, woken) = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&idx) = pool.name_to_idx.get(&name) else {
+                return KernReturn::InvalidArgument.code();
+            };
+            pool.signals += 1;
+            pool.last_signal = name;
+            Self::grant(&mut pool.entries[idx])
+        };
+        if let Some(sig) = woken {
+            sig.wake();
         }
         res
     }
+
     fn signal_all(&self, name: u32) -> u32 {
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        pool.signals += 1;
-        pool.last_signal = name;
-        let Some(entry) = pool.entries[..hwm].iter_mut().find(|e| e.name == name) else {
-            return KernReturn::InvalidArgument.code();
-        };
-        for waiter in &mut entry.waiters {
-            if waiter.state == 1 {
-                waiter.state = 2;
+        let mut to_wake = Vec::new();
+        {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&idx) = pool.name_to_idx.get(&name) else {
+                return KernReturn::InvalidArgument.code();
+            };
+            pool.signals += 1;
+            pool.last_signal = name;
+            for waiter in &mut pool.entries[idx].waiters {
+                if waiter.state == 1 {
+                    waiter.state = 2;
+                    if let Some(sig) = waiter.signal.take() {
+                        to_wake.push(sig);
+                    }
+                }
             }
         }
-        pool.signal_epoch = pool.signal_epoch.wrapping_add(1);
-        self.cv.notify_all();
+        for sig in to_wake {
+            sig.wake();
+        }
         KernReturn::Success.code()
     }
-    fn begin(&self, name: u32) -> Result<u64, u32> {
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
+
+    fn begin_inner(
+        &self,
+        name: u32,
+        attach_signal: bool,
+    ) -> Result<(u64, Option<Arc<WaiterSignal>>), u32> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&idx) = pool.name_to_idx.get(&name) else {
+            return Err(KernReturn::InvalidArgument.code());
+        };
         pool.waits += 1;
         pool.last_wait = name;
-        let entry = pool.entries[..hwm]
-            .iter_mut()
-            .find(|e| e.name == name)
-            .ok_or(KernReturn::InvalidArgument.code())?;
+        let entry = &mut pool.entries[idx];
         if entry.count != 0 {
             entry.count -= 1;
-            return Ok(0);
+            return Ok((0, None));
         }
-        let waiter = entry
+        let waiter_pos = entry
             .waiters
-            .iter_mut()
-            .find(|w| w.state == 0)
+            .iter()
+            .position(|w| w.state == 0)
             .ok_or(KernReturn::ResourceShortage.code())?;
         entry.next = entry
             .next
             .checked_add(1)
             .ok_or(KernReturn::ResourceShortage.code())?;
-        *waiter = Waiter {
-            id: entry.next,
-            state: 1,
-        };
-        Ok(waiter.id)
-    }
-    fn poll(&self, name: u32, id: u64, cancel: bool) -> Option<u32> {
-        let hwm = self.hwm.load(Ordering::Acquire).min(LIMIT);
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = pool.entries[..hwm].iter_mut().find(|e| e.name == name) else {
-            return Some(KernReturn::Terminated.code());
-        };
-        let Some(index) = entry
-            .waiters
-            .iter()
-            .position(|w| w.id == id && w.state != 0)
-        else {
-            return Some(KernReturn::InvalidArgument.code());
-        };
-        let granted = entry.waiters[index].state == 2;
-        if granted || cancel {
-            entry.waiters[index] = Waiter::default();
-            if cancel && granted {
-                Self::grant(entry);
-            }
-            Some(if cancel {
-                KernReturn::Aborted.code()
-            } else {
-                KernReturn::Success.code()
-            })
+        let id = entry.next;
+        let sig = if attach_signal {
+            Some(acquire_signal())
         } else {
             None
+        };
+        entry.waiters[waiter_pos] = Waiter {
+            id,
+            state: 1,
+            signal: sig.as_ref().map(Arc::clone),
+        };
+        Ok((id, sig))
+    }
+
+    #[cfg(test)]
+    fn begin(&self, name: u32) -> Result<u64, u32> {
+        self.begin_inner(name, false).map(|(id, _)| id)
+    }
+
+    fn poll(&self, name: u32, id: u64, cancel: bool) -> Option<u32> {
+        let (result, handoff) = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&idx) = pool.name_to_idx.get(&name) else {
+                return Some(KernReturn::Terminated.code());
+            };
+            let entry = &mut pool.entries[idx];
+            let Some(index) = entry
+                .waiters
+                .iter()
+                .position(|w| w.id == id && w.state != 0)
+            else {
+                return Some(KernReturn::InvalidArgument.code());
+            };
+            let granted = entry.waiters[index].state == 2;
+            if granted || cancel {
+                entry.waiters[index] = Waiter::default();
+                let next_sig = if cancel && granted {
+                    Self::grant(entry).1
+                } else {
+                    None
+                };
+                (
+                    Some(if cancel {
+                        KernReturn::Aborted.code()
+                    } else {
+                        KernReturn::Success.code()
+                    }),
+                    next_sig,
+                )
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(sig) = handoff {
+            sig.wake();
         }
+        result
     }
 }
 
@@ -373,16 +494,11 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         unsafe { enter() };
         return Some(res);
     }
-    if !process.semaphores.contains(name) {
-        return Some(KernReturn::InvalidArgument.code());
-    }
     if trap == Syscall::SemaphoreSignal {
-        let result = process.semaphores.signal(name);
-        return Some(result);
+        return Some(process.semaphores.signal(name));
     }
     if trap == Syscall::SemaphoreSignalAll {
-        let result = process.semaphores.signal_all(name);
-        return Some(result);
+        return Some(process.semaphores.signal_all(name));
     }
     // semaphore_wait_signal_trap (-37) and semaphore_timedwait_signal_trap (-39):
     // atomically signal arguments[1] before waiting on arguments[0].
@@ -391,6 +507,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Syscall::SemaphoreWaitSignal | Syscall::SemaphoreTimedwaitSignal
     );
     if is_wait_signal {
+        if !process.semaphores.contains(name) {
+            return Some(KernReturn::InvalidArgument.code());
+        }
         let sig_name = frame.arguments[1] as u32;
         if frame.arguments[1] != u64::from(sig_name)
             || !process.ports.has_send(sig_name)
@@ -407,8 +526,8 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Ok(t) => t,
         Err(e) => return Some(e),
     };
-    let id = match process.semaphores.begin(name) {
-        Ok(id) => id,
+    let (id, sig) = match process.semaphores.begin_inner(name, true) {
+        Ok(pair) => pair,
         Err(e) => return Some(e),
     };
     if id == 0 {
@@ -424,9 +543,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         process.semaphores.poll(name, id, true);
         return None;
     };
+    let sig = sig.expect("signal attached for blocking wait");
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     loop {
-        let observed = process.semaphores.wait_epoch();
         let stopping = process.stopping.load(Ordering::Acquire);
         if let Some(result) = process.semaphores.poll(name, id, stopping) {
             return Some(result);
@@ -446,7 +565,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             None => None,
         };
         unsafe { leave() };
-        process.semaphores.wait_for_signal(observed, remaining);
+        sig.wait(remaining);
         unsafe { enter() };
     }
 }

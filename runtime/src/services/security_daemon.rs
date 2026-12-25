@@ -3,14 +3,15 @@
 //! `com.apple.securityd.general`, and `com.apple.secd`.
 //!
 //! Provides an in-memory `NativeKeychainStore` with optional JSON persistence
-//! under `<root>/var/Keychains/harmonios_keychain.json`, plus `SecRandomCopyBytes`
+//! under `<root>/Library/Keychains/harmonios_keychain.json`, plus `SecRandomCopyBytes`
 //! and `SecTrustEvaluate` XPC handlers.
 
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
 use crate::xpc::{
-    Value, XpcDecoder, XpcReplyBuilder, XPC_TYPE_BOOL, XPC_TYPE_DATA, XPC_TYPE_DICTIONARY,
-    XPC_TYPE_INT64, XPC_TYPE_STRING, XPC_TYPE_UINT64,
+    Value, XpcArrayValueBuilder, XpcDecoder, XpcDictValueBuilder, XpcReplyBuilder,
+    XPC_TYPE_BOOL, XPC_TYPE_DATA, XPC_TYPE_DICTIONARY, XPC_TYPE_INT64, XPC_TYPE_STRING,
+    XPC_TYPE_UINT64,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
@@ -33,9 +34,27 @@ pub const ERR_SEC_PARAM: i64 = -50;
 pub const ERR_SEC_DUPLICATE_ITEM: i64 = -25299;
 pub const ERR_SEC_ITEM_NOT_FOUND: i64 = -25300;
 
-const KEYCHAIN_REL_PATH: &str = "var/Keychains/harmonios_keychain.json";
+const KEYCHAIN_REL_PATH: &str = "Library/Keychains/harmonios_keychain.json";
+const LEGACY_KEYCHAIN_REL_PATH: &str = "var/Keychains/harmonios_keychain.json";
 const MAX_RANDOM_BYTES: usize = 4096;
 const MAX_XPC_ATTRS: u32 = 64;
+
+fn normalize_sec_class(raw: &str) -> String {
+    match raw {
+        "genp" | "kSecClassGenericPassword" => "genp".to_string(),
+        "inet" | "kSecClassInternetPassword" => "inet".to_string(),
+        "cert" | "kSecClassCertificate" => "cert".to_string(),
+        "keys" | "kSecClassKey" => "keys".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchLimit {
+    One,
+    All,
+    Count(usize),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeychainKey {
@@ -184,9 +203,15 @@ impl SecurityOp {
 }
 
 #[derive(Debug, Default)]
+struct KeychainState {
+    items: HashMap<KeychainKey, KeychainItem>,
+    loaded_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
 pub struct NativeKeychainStore {
     root_override: Option<PathBuf>,
-    items: Mutex<HashMap<KeychainKey, KeychainItem>>,
+    state: Mutex<KeychainState>,
     next_ref_id: AtomicU64,
     rng_state: AtomicU64,
 }
@@ -195,7 +220,7 @@ impl NativeKeychainStore {
     pub fn new() -> Self {
         let store = Self {
             root_override: None,
-            items: Mutex::new(HashMap::new()),
+            state: Mutex::new(KeychainState::default()),
             next_ref_id: AtomicU64::new(1),
             rng_state: AtomicU64::new(Self::initial_seed()),
         };
@@ -206,7 +231,7 @@ impl NativeKeychainStore {
     pub fn with_root(root: PathBuf) -> Self {
         let store = Self {
             root_override: Some(root),
-            items: Mutex::new(HashMap::new()),
+            state: Mutex::new(KeychainState::default()),
             next_ref_id: AtomicU64::new(1),
             rng_state: AtomicU64::new(Self::initial_seed()),
         };
@@ -240,17 +265,31 @@ impl NativeKeychainStore {
         Some(self.ios_root()?.join(KEYCHAIN_REL_PATH))
     }
 
-    fn load_from_disk(&self) {
+    fn legacy_persistence_path(&self) -> Option<PathBuf> {
+        Some(self.ios_root()?.join(LEGACY_KEYCHAIN_REL_PATH))
+    }
+
+    fn ensure_loaded_locked(&self, guard: &mut KeychainState) {
         let Some(path) = self.persistence_path() else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        if guard.loaded_path.as_ref() == Some(&path) {
+            return;
+        }
+        let prev_loaded = guard.loaded_path.replace(path.clone());
+        if prev_loaded.is_some() {
+            guard.items.clear();
+        }
+        let bytes = std::fs::read(&path).ok().or_else(|| {
+            self.legacy_persistence_path()
+                .and_then(|legacy| std::fs::read(&legacy).ok())
+        });
+        let Some(bytes) = bytes else {
             return;
         };
         let Ok(entries) = serde_json::from_slice::<Vec<PersistedKeychainEntry>>(&bytes) else {
             return;
         };
-        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let mut max_id = 0u64;
         for entry in entries {
             if entry.item.persistent_ref.len() >= 16 {
@@ -258,14 +297,19 @@ impl NativeKeychainStore {
                     max_id = max_id.max(u64::from_le_bytes(raw));
                 }
             }
-            guard.insert(entry.key, entry.item);
+            guard.items.entry(entry.key).or_insert(entry.item);
         }
         if max_id > 0 {
             self.next_ref_id.fetch_max(max_id + 1, Ordering::AcqRel);
         }
     }
 
-    fn save_to_disk_locked(&self, guard: &HashMap<KeychainKey, KeychainItem>) {
+    fn load_from_disk(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
+    }
+
+    fn save_to_disk_locked(&self, guard: &KeychainState) {
         let Some(path) = self.persistence_path() else {
             return;
         };
@@ -273,6 +317,7 @@ impl NativeKeychainStore {
             let _ = std::fs::create_dir_all(parent);
         }
         let entries: Vec<PersistedKeychainEntry> = guard
+            .items
             .iter()
             .map(|(k, v)| PersistedKeychainEntry {
                 key: k.clone(),
@@ -313,16 +358,18 @@ impl NativeKeychainStore {
 
     pub fn add_item(
         &self,
-        key: KeychainKey,
+        mut key: KeychainKey,
         data: Vec<u8>,
         attributes: HashMap<String, KeychainAttrValue>,
     ) -> Result<Vec<u8>, i64> {
-        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(&key) {
+        key.class = normalize_sec_class(&key.class);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
+        if guard.items.contains_key(&key) {
             return Err(ERR_SEC_DUPLICATE_ITEM);
         }
         let persistent_ref = self.next_persistent_ref(&key);
-        guard.insert(
+        guard.items.insert(
             key,
             KeychainItem {
                 data,
@@ -338,16 +385,47 @@ impl NativeKeychainStore {
         if !query.has_any_filter() {
             return Err(ERR_SEC_PARAM);
         }
-        let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
         let exact = query.to_exact_key();
-        if let Some(item) = guard.get(&exact) {
+        if let Some(item) = guard.items.get(&exact) {
             return Ok((exact, item.clone()));
         }
         guard
+            .items
             .iter()
             .find(|(k, _)| k.matches_query(query))
             .map(|(k, v)| (k.clone(), v.clone()))
             .ok_or(ERR_SEC_ITEM_NOT_FOUND)
+    }
+
+    pub fn copy_matching_all(
+        &self,
+        query: &KeychainQuery,
+        limit: Option<usize>,
+    ) -> Result<Vec<(KeychainKey, KeychainItem)>, i64> {
+        if !query.has_any_filter() {
+            return Err(ERR_SEC_PARAM);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
+        let mut matches: Vec<(KeychainKey, KeychainItem)> = guard
+            .items
+            .iter()
+            .filter(|(k, _)| k.matches_query(query))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if matches.is_empty() {
+            return Err(ERR_SEC_ITEM_NOT_FOUND);
+        }
+        matches.sort_by(|(a, _), (b, _)| {
+            (&a.class, &a.service, &a.account, &a.access_group)
+                .cmp(&(&b.class, &b.service, &b.account, &b.access_group))
+        });
+        if let Some(max_items) = limit {
+            matches.truncate(max_items);
+        }
+        Ok(matches)
     }
 
     pub fn update_item(
@@ -359,12 +437,14 @@ impl NativeKeychainStore {
         if !query.has_any_filter() {
             return Err(ERR_SEC_PARAM);
         }
-        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
         let exact = query.to_exact_key();
-        let target_key = if guard.contains_key(&exact) {
+        let target_key = if guard.items.contains_key(&exact) {
             Some(exact)
         } else {
             guard
+                .items
                 .keys()
                 .find(|k| k.matches_query(query))
                 .cloned()
@@ -372,7 +452,7 @@ impl NativeKeychainStore {
         let Some(key) = target_key else {
             return Err(ERR_SEC_ITEM_NOT_FOUND);
         };
-        if let Some(item) = guard.get_mut(&key) {
+        if let Some(item) = guard.items.get_mut(&key) {
             if let Some(d) = new_data {
                 item.data = d;
             }
@@ -388,10 +468,11 @@ impl NativeKeychainStore {
         if !query.has_any_filter() {
             return Err(ERR_SEC_PARAM);
         }
-        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|k, _| !k.matches_query(query));
-        let removed = before.saturating_sub(guard.len());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_loaded_locked(&mut guard);
+        let before = guard.items.len();
+        guard.items.retain(|k, _| !k.matches_query(query));
+        let removed = before.saturating_sub(guard.items.len());
         if removed == 0 {
             return Err(ERR_SEC_ITEM_NOT_FOUND);
         }
@@ -440,14 +521,79 @@ impl NativeKeychainStore {
         None
     }
 
+    fn extract_bool(root: Value<'_>, keys: &[&[u8]]) -> Option<bool> {
+        for key in keys {
+            if let Some(val) = XpcDecoder::dictionary_get(root, key) {
+                if let Some(b) = XpcDecoder::bool_val(val) {
+                    return Some(b);
+                }
+                if let Some(n) = XpcDecoder::integer(val) {
+                    return Some(n != 0);
+                }
+            }
+        }
+        None
+    }
+
+    fn extract_match_limit(root: Value<'_>) -> MatchLimit {
+        let source = XpcDecoder::dictionary_get(root, b"query")
+            .filter(|v| v.kind == XPC_TYPE_DICTIONARY)
+            .unwrap_or(root);
+        for key in [b"m_Limit".as_slice(), b"kSecMatchLimit".as_slice(), b"match_limit".as_slice()] {
+            if let Some(val) = XpcDecoder::dictionary_get(source, key)
+                .or_else(|| XpcDecoder::dictionary_get(root, key))
+            {
+                if let Some(s) = XpcDecoder::string(val) {
+                    return match s {
+                        "m_LimitAll" | "kSecMatchLimitAll" | "all" => MatchLimit::All,
+                        "m_LimitOne" | "kSecMatchLimitOne" | "one" => MatchLimit::One,
+                        _ => MatchLimit::One,
+                    };
+                }
+                if let Some(n) = XpcDecoder::int64(val) {
+                    return if n <= 0 {
+                        MatchLimit::All
+                    } else if n == 1 {
+                        MatchLimit::One
+                    } else {
+                        MatchLimit::Count(n as usize)
+                    };
+                }
+                if let Some(n) = XpcDecoder::uint64(val) {
+                    return if n == 0 {
+                        MatchLimit::All
+                    } else if n == 1 {
+                        MatchLimit::One
+                    } else {
+                        MatchLimit::Count(n as usize)
+                    };
+                }
+            }
+        }
+        MatchLimit::One
+    }
+
     fn extract_query(root: Value<'_>) -> KeychainQuery {
         let source = XpcDecoder::dictionary_get(root, b"query")
             .filter(|v| v.kind == XPC_TYPE_DICTIONARY)
             .unwrap_or(root);
         KeychainQuery {
-            class: Self::extract_str(source, &[b"class", b"kSecClass"]),
-            service: Self::extract_str(source, &[b"service", b"svce", b"kSecAttrService"]),
-            account: Self::extract_str(source, &[b"account", b"acct", b"kSecAttrAccount"]),
+            class: Self::extract_str(source, &[b"class", b"kSecClass", b"sec_class"])
+                .map(|s| normalize_sec_class(&s)),
+            service: Self::extract_str(
+                source,
+                &[b"service", b"svce", b"kSecAttrService", b"srvr", b"kSecAttrServer"],
+            ),
+            account: Self::extract_str(
+                source,
+                &[
+                    b"account",
+                    b"acct",
+                    b"kSecAttrAccount",
+                    b"atag",
+                    b"kSecAttrApplicationTag",
+                ],
+            ),
             access_group: Self::extract_str(
                 source,
                 &[b"access_group", b"agrp", b"kSecAttrAccessGroup"],
@@ -477,12 +623,17 @@ impl NativeKeychainStore {
                 "op" | "operation"
                     | "class"
                     | "kSecClass"
+                    | "sec_class"
                     | "service"
                     | "svce"
                     | "kSecAttrService"
+                    | "srvr"
+                    | "kSecAttrServer"
                     | "account"
                     | "acct"
                     | "kSecAttrAccount"
+                    | "atag"
+                    | "kSecAttrApplicationTag"
                     | "access_group"
                     | "agrp"
                     | "kSecAttrAccessGroup"
@@ -493,6 +644,21 @@ impl NativeKeychainStore {
                     | "attributes"
                     | "attributes_to_update"
                     | "update"
+                    | "r_Data"
+                    | "kSecReturnData"
+                    | "return_data"
+                    | "r_Attributes"
+                    | "kSecReturnAttributes"
+                    | "return_attributes"
+                    | "r_PersistentRef"
+                    | "kSecReturnPersistentRef"
+                    | "return_persistent_ref"
+                    | "r_Ref"
+                    | "kSecReturnRef"
+                    | "return_ref"
+                    | "m_Limit"
+                    | "kSecMatchLimit"
+                    | "match_limit"
             ) {
                 continue;
             }
@@ -544,35 +710,147 @@ impl NativeKeychainStore {
             }
             SecurityOp::CopyMatching => {
                 let query = Self::extract_query(root);
-                match self.copy_matching(&query) {
-                    Ok((key, item)) => {
-                        rb.put_int64(b"status", ERR_SEC_SUCCESS)?;
-                        rb.put_string(b"class", key.class.as_bytes())?;
-                        rb.put_string(b"service", key.service.as_bytes())?;
-                        rb.put_string(b"account", key.account.as_bytes())?;
-                        rb.put_string(b"access_group", key.access_group.as_bytes())?;
-                        rb.put_data(b"v_Data", &item.data)?;
-                        rb.put_data(b"v_PersistentRef", &item.persistent_ref)?;
-                        for (attr_k, attr_v) in &item.attributes {
-                            let k_bytes = attr_k.as_bytes();
-                            match attr_v {
-                                KeychainAttrValue::String(s) => {
-                                    rb.put_string(k_bytes, s.as_bytes())?;
-                                }
-                                KeychainAttrValue::Data(d) => {
-                                    rb.put_data(k_bytes, d)?;
-                                }
-                                KeychainAttrValue::Int64(n) => {
-                                    rb.put_int64(k_bytes, *n)?;
-                                }
-                                KeychainAttrValue::Bool(b) => {
-                                    rb.put_bool(k_bytes, *b)?;
+                let query_source = XpcDecoder::dictionary_get(root, b"query")
+                    .filter(|v| v.kind == XPC_TYPE_DICTIONARY)
+                    .unwrap_or(root);
+                let return_data = Self::extract_bool(
+                    query_source,
+                    &[b"r_Data", b"kSecReturnData", b"return_data"],
+                )
+                .or_else(|| {
+                    Self::extract_bool(root, &[b"r_Data", b"kSecReturnData", b"return_data"])
+                })
+                .unwrap_or(true);
+                let return_attrs = Self::extract_bool(
+                    query_source,
+                    &[b"r_Attributes", b"kSecReturnAttributes", b"return_attributes"],
+                )
+                .or_else(|| {
+                    Self::extract_bool(
+                        root,
+                        &[b"r_Attributes", b"kSecReturnAttributes", b"return_attributes"],
+                    )
+                })
+                .unwrap_or(true);
+                let return_pref = Self::extract_bool(
+                    query_source,
+                    &[
+                        b"r_PersistentRef",
+                        b"kSecReturnPersistentRef",
+                        b"return_persistent_ref",
+                    ],
+                )
+                .or_else(|| {
+                    Self::extract_bool(
+                        root,
+                        &[
+                            b"r_PersistentRef",
+                            b"kSecReturnPersistentRef",
+                            b"return_persistent_ref",
+                        ],
+                    )
+                })
+                .unwrap_or(true);
+                let match_limit = Self::extract_match_limit(root);
+
+                match match_limit {
+                    MatchLimit::One => match self.copy_matching(&query) {
+                        Ok((key, item)) => {
+                            rb.put_int64(b"status", ERR_SEC_SUCCESS)?;
+                            if return_attrs {
+                                rb.put_string(b"class", key.class.as_bytes())?;
+                                rb.put_string(b"service", key.service.as_bytes())?;
+                                rb.put_string(b"account", key.account.as_bytes())?;
+                                rb.put_string(b"access_group", key.access_group.as_bytes())?;
+                            }
+                            if return_data {
+                                rb.put_data(b"v_Data", &item.data)?;
+                            }
+                            if return_pref {
+                                rb.put_data(b"v_PersistentRef", &item.persistent_ref)?;
+                            }
+                            if return_attrs {
+                                for (attr_k, attr_v) in &item.attributes {
+                                    let k_bytes = attr_k.as_bytes();
+                                    match attr_v {
+                                        KeychainAttrValue::String(s) => {
+                                            rb.put_string(k_bytes, s.as_bytes())?;
+                                        }
+                                        KeychainAttrValue::Data(d) => {
+                                            rb.put_data(k_bytes, d)?;
+                                        }
+                                        KeychainAttrValue::Int64(n) => {
+                                            rb.put_int64(k_bytes, *n)?;
+                                        }
+                                        KeychainAttrValue::Bool(b) => {
+                                            rb.put_bool(k_bytes, *b)?;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(code) => {
-                        rb.put_int64(b"status", code)?;
+                        Err(code) => {
+                            rb.put_int64(b"status", code)?;
+                        }
+                    },
+                    MatchLimit::All | MatchLimit::Count(_) => {
+                        let limit = match match_limit {
+                            MatchLimit::Count(n) => Some(n),
+                            _ => None,
+                        };
+                        match self.copy_matching_all(&query, limit) {
+                            Ok(matches) => {
+                                let mut arr_buf = vec![0u8; 6144];
+                                let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
+                                let mut item_buf = vec![0u8; 2048];
+                                for (key, item) in &matches {
+                                    let mut db = XpcDictValueBuilder::new(&mut item_buf)?;
+                                    if return_attrs {
+                                        db.put_string(b"class", key.class.as_bytes())?;
+                                        db.put_string(b"service", key.service.as_bytes())?;
+                                        db.put_string(b"account", key.account.as_bytes())?;
+                                        db.put_string(
+                                            b"access_group",
+                                            key.access_group.as_bytes(),
+                                        )?;
+                                    }
+                                    if return_data {
+                                        db.put_data(b"v_Data", &item.data)?;
+                                    }
+                                    if return_pref {
+                                        db.put_data(b"v_PersistentRef", &item.persistent_ref)?;
+                                    }
+                                    if return_attrs {
+                                        for (attr_k, attr_v) in &item.attributes {
+                                            let k_bytes = attr_k.as_bytes();
+                                            match attr_v {
+                                                KeychainAttrValue::String(s) => {
+                                                    db.put_string(k_bytes, s.as_bytes())?;
+                                                }
+                                                KeychainAttrValue::Data(d) => {
+                                                    db.put_data(k_bytes, d)?;
+                                                }
+                                                KeychainAttrValue::Int64(n) => {
+                                                    db.put_int64(k_bytes, *n)?;
+                                                }
+                                                KeychainAttrValue::Bool(b) => {
+                                                    db.put_bool(k_bytes, *b)?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let item_len = db.finish();
+                                    arr.push_raw_value(&item_buf[..item_len])?;
+                                }
+                                let arr_len = arr.finish();
+                                rb.put_int64(b"status", ERR_SEC_SUCCESS)?;
+                                rb.put_int64(b"count", matches.len() as i64)?;
+                                rb.put_raw_value(b"items", &arr_buf[..arr_len])?;
+                            }
+                            Err(code) => {
+                                rb.put_int64(b"status", code)?;
+                            }
+                        }
                     }
                 }
             }
@@ -1016,5 +1294,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec_return_flags_and_match_limit_semantics() {
+        let store = NativeKeychainStore::new();
+
+        for (cls, acct, val) in [
+            (b"kSecClassGenericPassword".as_slice(), b"u1".as_slice(), b"s1".as_slice()),
+            (b"kSecClassInternetPassword".as_slice(), b"u2".as_slice(), b"s2".as_slice()),
+            (b"kSecClassCertificate".as_slice(), b"c1".as_slice(), b"der1".as_slice()),
+            (b"kSecClassKey".as_slice(), b"k1".as_slice(), b"key1".as_slice()),
+        ] {
+            let reply = send_xpc_op(&store, |b| {
+                b.put_string(b"op", b"add").unwrap();
+                b.put_string(b"kSecClass", cls).unwrap();
+                b.put_string(b"kSecAttrService", b"svc.multi").unwrap();
+                b.put_string(b"kSecAttrAccount", acct).unwrap();
+                b.put_string(b"kSecAttrAccessGroup", b"grp.multi").unwrap();
+                b.put_data(b"v_Data", val).unwrap();
+                b.put_string(b"label", acct).unwrap();
+            });
+            let root = XpcDecoder::parse_root(&reply).unwrap();
+            assert_eq!(
+                XpcDecoder::int64(XpcDecoder::dictionary_get(root, b"status").unwrap()),
+                Some(ERR_SEC_SUCCESS)
+            );
+        }
+
+        // kSecReturnData = true, kSecReturnAttributes = false -> only v_Data, no class/label
+        let data_only = send_xpc_op(&store, |b| {
+            b.put_string(b"op", b"copy_matching").unwrap();
+            b.put_string(b"kSecClass", b"cert").unwrap();
+            b.put_string(b"kSecAttrService", b"svc.multi").unwrap();
+            b.put_string(b"kSecAttrAccount", b"c1").unwrap();
+            b.put_bool(b"kSecReturnData", true).unwrap();
+            b.put_bool(b"kSecReturnAttributes", false).unwrap();
+        });
+        let data_root = XpcDecoder::parse_root(&data_only).unwrap();
+        assert_eq!(
+            XpcDecoder::int64(XpcDecoder::dictionary_get(data_root, b"status").unwrap()),
+            Some(ERR_SEC_SUCCESS)
+        );
+        assert_eq!(
+            XpcDecoder::data(XpcDecoder::dictionary_get(data_root, b"v_Data").unwrap()),
+            Some(b"der1".as_slice())
+        );
+        assert!(XpcDecoder::dictionary_get(data_root, b"class").is_none());
+        assert!(XpcDecoder::dictionary_get(data_root, b"label").is_none());
+
+        // kSecReturnData = false, kSecReturnAttributes = true -> attributes, no v_Data
+        let attrs_only = send_xpc_op(&store, |b| {
+            b.put_string(b"op", b"copy_matching").unwrap();
+            b.put_string(b"kSecClass", b"keys").unwrap();
+            b.put_string(b"kSecAttrService", b"svc.multi").unwrap();
+            b.put_string(b"kSecAttrAccount", b"k1").unwrap();
+            b.put_bool(b"kSecReturnData", false).unwrap();
+            b.put_bool(b"kSecReturnAttributes", true).unwrap();
+        });
+        let attrs_root = XpcDecoder::parse_root(&attrs_only).unwrap();
+        assert_eq!(
+            XpcDecoder::int64(XpcDecoder::dictionary_get(attrs_root, b"status").unwrap()),
+            Some(ERR_SEC_SUCCESS)
+        );
+        assert!(XpcDecoder::dictionary_get(attrs_root, b"v_Data").is_none());
+        assert_eq!(
+            XpcDecoder::string(XpcDecoder::dictionary_get(attrs_root, b"class").unwrap()),
+            Some("keys")
+        );
+
+        // kSecMatchLimit = kSecMatchLimitAll -> returns all 4 items in array
+        let all_reply = send_xpc_op(&store, |b| {
+            b.put_string(b"op", b"copy_matching").unwrap();
+            b.put_string(b"kSecAttrService", b"svc.multi").unwrap();
+            b.put_string(b"kSecMatchLimit", b"kSecMatchLimitAll").unwrap();
+        });
+        let all_root = XpcDecoder::parse_root(&all_reply).unwrap();
+        assert_eq!(
+            XpcDecoder::int64(XpcDecoder::dictionary_get(all_root, b"status").unwrap()),
+            Some(ERR_SEC_SUCCESS)
+        );
+        assert_eq!(
+            XpcDecoder::int64(XpcDecoder::dictionary_get(all_root, b"count").unwrap()),
+            Some(4)
+        );
+        let items_arr = XpcDecoder::dictionary_get(all_root, b"items").unwrap();
+        assert!(XpcDecoder::array_get(items_arr, 3).is_some());
+        assert!(XpcDecoder::array_get(items_arr, 4).is_none());
     }
 }

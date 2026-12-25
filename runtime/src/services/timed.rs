@@ -218,12 +218,15 @@ impl SystemService for TimedService {
 
     fn can_handle_xpc(
         &self,
-        _payload: &[u8],
+        payload: &[u8],
         remote_dest: u32,
         _process: &Process,
         connections: &[u32],
     ) -> bool {
         connections.contains(&remote_dest)
+            && XpcDecoder::parse_root(payload)
+                .and_then(|r| XpcDecoder::dictionary_get(r, b"TMCommand"))
+                .is_some()
     }
 
     fn handle_xpc(

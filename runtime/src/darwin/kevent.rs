@@ -6,8 +6,9 @@
 //! message receipt and full ownership/QoS inheritance remain unsupported.
 
 use super::ordinary_kqueue::{
-    clock_now, next_repeating_deadline, scale_interval, NOTE_ABSOLUTE, NOTE_MACHTIME,
-    NOTE_MACH_CONTINUOUS_TIME,
+    clock_now, current_memorystatus_note, diff_vnode_snapshot, next_repeating_deadline,
+    poll_memorystatus_note, scale_interval, snapshot_vnode, VnodeSnapshot, NOTE_ABSOLUTE,
+    NOTE_LOWAT, NOTE_MACHTIME, NOTE_MACH_CONTINUOUS_TIME,
 };
 use super::{threads, workloop_sync, CopyIn, CopyOut, Process, TrapFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -154,6 +155,28 @@ fn udata_matches(raw_event: &[u8; KEVENT_QOS_SIZE], note: UserNote) -> bool {
 struct PtyReadReg {
     workloop: u64,
     ident: u64,
+    lowat: u64,
+    raw_event: [u8; KEVENT_QOS_SIZE],
+    enabled: bool,
+    defer_delete: bool,
+}
+
+struct VnodeWatchReg {
+    workloop: u64,
+    ident: u32,
+    fflags: u32,
+    snapshot: VnodeSnapshot,
+    raw_event: [u8; KEVENT_QOS_SIZE],
+    enabled: bool,
+    defer_delete: bool,
+}
+
+struct MemstatusWatchReg {
+    workloop: u64,
+    ident: u64,
+    fflags: u32,
+    last_level: u32,
+    delivered_initial: bool,
     raw_event: [u8; KEVENT_QOS_SIZE],
     enabled: bool,
     defer_delete: bool,
@@ -198,6 +221,8 @@ pub struct StateTables {
     pty_reads: std::sync::Mutex<Vec<PtyReadReg>>,
     proc_watches: std::sync::Mutex<Vec<ProcWatchReg>>,
     signal_watches: std::sync::Mutex<Vec<SignalWatchReg>>,
+    vnode_watches: std::sync::Mutex<Vec<VnodeWatchReg>>,
+    memstatus_watches: std::sync::Mutex<Vec<MemstatusWatchReg>>,
     manager_event: [AtomicU64; 9],
     manager_leased: AtomicBool,
     manager_epoch: AtomicU64,
@@ -246,6 +271,16 @@ impl State {
         if let Ok(regs) = self.pty_reads.try_lock() {
             if regs.iter().any(|r| r.enabled) {
                 wait_ms = wait_ms.min(25);
+            }
+        }
+        if let Ok(regs) = self.vnode_watches.try_lock() {
+            if regs.iter().any(|r| r.enabled) {
+                wait_ms = wait_ms.min(50);
+            }
+        }
+        if let Ok(regs) = self.memstatus_watches.try_lock() {
+            if regs.iter().any(|r| r.enabled) {
+                wait_ms = wait_ms.min(250);
             }
         }
         let t_hwm = self.timer_hwm.load(Ordering::Acquire).min(TIMER_CAPACITY);
@@ -339,6 +374,9 @@ impl Default for State {
             std::ptr::addr_of_mut!((*ptr).pty_reads).write(std::sync::Mutex::new(Vec::new()));
             std::ptr::addr_of_mut!((*ptr).proc_watches).write(std::sync::Mutex::new(Vec::new()));
             std::ptr::addr_of_mut!((*ptr).signal_watches).write(std::sync::Mutex::new(Vec::new()));
+            std::ptr::addr_of_mut!((*ptr).vnode_watches).write(std::sync::Mutex::new(Vec::new()));
+            std::ptr::addr_of_mut!((*ptr).memstatus_watches)
+                .write(std::sync::Mutex::new(Vec::new()));
             Box::from_raw(ptr)
         };
         Self {
@@ -958,9 +996,33 @@ impl State {
                 if reg.workloop != 0
                     && reg.enabled
                     && !self.machport_leased(reg.workloop)
-                    && poll_readable_fd(process, reg.ident as u32).is_some()
+                    && poll_readable_fd(process, reg.ident as u32)
+                        .is_some_and(|(avail, is_eof)| is_eof || avail >= reg.lowat)
                 {
                     return reg.workloop;
+                }
+            }
+        }
+        if let Ok(regs) = self.vnode_watches.try_lock() {
+            for reg in regs.iter() {
+                if reg.workloop != 0 && reg.enabled && !self.machport_leased(reg.workloop) {
+                    if let Some(cur) = snapshot_vnode(process, reg.ident) {
+                        let mut prev = reg.snapshot;
+                        if diff_vnode_snapshot(&mut prev, cur, reg.fflags) != 0 {
+                            return reg.workloop;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(regs) = self.memstatus_watches.try_lock() {
+            for reg in regs.iter() {
+                if reg.workloop != 0 && reg.enabled && !self.machport_leased(reg.workloop) {
+                    let mut last = reg.last_level;
+                    let mut deliv = reg.delivered_initial;
+                    if poll_memorystatus_note(reg.fflags, &mut last, &mut deliv).is_some() {
+                        return reg.workloop;
+                    }
                 }
             }
         }
@@ -1073,6 +1135,9 @@ impl State {
                 let Some((avail, is_eof)) = poll_readable_fd(process, reg.ident as u32) else {
                     continue;
                 };
+                if !is_eof && avail < reg.lowat {
+                    continue;
+                }
                 let mut bytes = reg.raw_event;
                 bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
                 let mut flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
@@ -1083,6 +1148,58 @@ impl State {
                 bytes[10..12].copy_from_slice(&flags.to_le_bytes());
                 write_u64(&mut bytes, 32, avail);
                 if (flags & (0x0080 | EV_ONESHOT) != 0) || (is_eof && avail == 0 && (flags & 0x0020) != 0) {
+                    reg.enabled = false;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                return true;
+            }
+        }
+        if let Ok(mut regs) = self.vnode_watches.try_lock() {
+            for reg in regs.iter_mut() {
+                if reg.workloop != workloop || !reg.enabled {
+                    continue;
+                }
+                let Some(cur) = snapshot_vnode(process, reg.ident) else {
+                    continue;
+                };
+                let fired = diff_vnode_snapshot(&mut reg.snapshot, cur, reg.fflags);
+                if fired == 0 {
+                    continue;
+                }
+                let mut bytes = reg.raw_event;
+                bytes[8..10].copy_from_slice(&EVFILT_VNODE.to_le_bytes());
+                let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                    & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+                bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+                bytes[24..28].copy_from_slice(&fired.to_le_bytes());
+                write_u64(&mut bytes, 32, 0);
+                if flags & (0x0080 | EV_ONESHOT) != 0 {
+                    reg.enabled = false;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                return true;
+            }
+        }
+        if let Ok(mut regs) = self.memstatus_watches.try_lock() {
+            for reg in regs.iter_mut() {
+                if reg.workloop != workloop || !reg.enabled {
+                    continue;
+                }
+                let Some(fired) = poll_memorystatus_note(
+                    reg.fflags,
+                    &mut reg.last_level,
+                    &mut reg.delivered_initial,
+                ) else {
+                    continue;
+                };
+                let mut bytes = reg.raw_event;
+                bytes[8..10].copy_from_slice(&EVFILT_MEMORYSTATUS.to_le_bytes());
+                let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                    & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+                bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+                bytes[24..28].copy_from_slice(&fired.to_le_bytes());
+                write_u64(&mut bytes, 32, 0);
+                if flags & (0x0080 | EV_ONESHOT) != 0 {
                     reg.enabled = false;
                 }
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
@@ -1151,11 +1268,12 @@ impl State {
 
     #[cfg(test)]
     fn apply(&self, note: UserNote) -> Result<(), u32> {
-        self.apply_event(0, note, &[0; KEVENT_QOS_SIZE])
+        self.apply_event(None, 0, note, &[0; KEVENT_QOS_SIZE])
     }
 
     fn apply_event(
         &self,
+        process: Option<&Process>,
         workloop: u64,
         note: UserNote,
         event: &[u8; KEVENT_QOS_SIZE],
@@ -1295,15 +1413,123 @@ impl State {
                         && udata_matches(&r.raw_event, note)
                 }) {
                     existing.raw_event = *event;
+                    if note.fflags & NOTE_LOWAT != 0 {
+                        existing.lowat = (note.data as i64).max(1) as u64;
+                    }
                     if note.flags & EV_DISABLE != 0 {
                         existing.enabled = false;
                     } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
                         existing.enabled = true;
                     }
                 } else if note.flags & EV_ADD != 0 {
+                    let lowat = if note.fflags & NOTE_LOWAT != 0 {
+                        (note.data as i64).max(1) as u64
+                    } else {
+                        0
+                    };
                     regs.push(PtyReadReg {
                         workloop,
                         ident: note.ident,
+                        lowat,
+                        raw_event: *event,
+                        enabled: (note.flags & EV_DISABLE) == 0,
+                        defer_delete: false,
+                    });
+                }
+            } else if note.filter == EVFILT_VNODE {
+                let fd = note.ident as u32;
+                let mut regs = self
+                    .vnode_watches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if note.flags & EV_DELETE != 0 {
+                    if let Some(idx) = regs.iter().position(|r| {
+                        r.workloop == workloop
+                            && r.ident == fd
+                            && udata_matches(&r.raw_event, note)
+                    }) {
+                        let saved_flags =
+                            u16::from_le_bytes(regs[idx].raw_event[10..12].try_into().unwrap());
+                        if (saved_flags & EV_DISPATCH2) == EV_DISPATCH2
+                            && (note.flags & EV_ENABLE) == 0
+                            && !regs[idx].enabled
+                        {
+                            regs[idx].defer_delete = true;
+                            return Err(EINPROGRESS);
+                        }
+                        regs.swap_remove(idx);
+                    }
+                } else if let Some(existing) = regs.iter_mut().find(|r| {
+                    r.workloop == workloop
+                        && r.ident == fd
+                        && udata_matches(&r.raw_event, note)
+                }) {
+                    existing.raw_event = *event;
+                    if note.fflags != 0 {
+                        existing.fflags = note.fflags;
+                    }
+                    if note.flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
+                        existing.enabled = true;
+                    }
+                } else if note.flags & EV_ADD != 0 {
+                    let snap = process
+                        .and_then(|p| snapshot_vnode(p, fd))
+                        .unwrap_or_default();
+                    regs.push(VnodeWatchReg {
+                        workloop,
+                        ident: fd,
+                        fflags: note.fflags,
+                        snapshot: snap,
+                        raw_event: *event,
+                        enabled: (note.flags & EV_DISABLE) == 0,
+                        defer_delete: false,
+                    });
+                }
+            } else if note.filter == EVFILT_MEMORYSTATUS {
+                let mut regs = self
+                    .memstatus_watches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if note.flags & EV_DELETE != 0 {
+                    if let Some(idx) = regs.iter().position(|r| {
+                        r.workloop == workloop
+                            && r.ident == note.ident
+                            && udata_matches(&r.raw_event, note)
+                    }) {
+                        let saved_flags =
+                            u16::from_le_bytes(regs[idx].raw_event[10..12].try_into().unwrap());
+                        if (saved_flags & EV_DISPATCH2) == EV_DISPATCH2
+                            && (note.flags & EV_ENABLE) == 0
+                            && !regs[idx].enabled
+                        {
+                            regs[idx].defer_delete = true;
+                            return Err(EINPROGRESS);
+                        }
+                        regs.swap_remove(idx);
+                    }
+                } else if let Some(existing) = regs.iter_mut().find(|r| {
+                    r.workloop == workloop
+                        && r.ident == note.ident
+                        && udata_matches(&r.raw_event, note)
+                }) {
+                    existing.raw_event = *event;
+                    if note.fflags != 0 {
+                        existing.fflags = note.fflags;
+                    }
+                    if note.flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if note.flags & (EV_ADD | EV_ENABLE) != 0 && !existing.defer_delete {
+                        existing.enabled = true;
+                    }
+                } else if note.flags & EV_ADD != 0 {
+                    regs.push(MemstatusWatchReg {
+                        workloop,
+                        ident: note.ident,
+                        fflags: note.fflags,
+                        last_level: current_memorystatus_note(),
+                        delivered_initial: false,
                         raw_event: *event,
                         enabled: (note.flags & EV_DISABLE) == 0,
                         defer_delete: false,
@@ -1703,7 +1929,7 @@ fn dispatch_changes(
                 || !matches!(command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)
             {
                 let wl_id = if workloop { frame.arguments[0] } else { 0 };
-                return process.workqueue.apply_event(wl_id, note, &event);
+                return process.workqueue.apply_event(Some(process), wl_id, note, &event);
             }
             // XNU only permits a blocking registration as the last change,
             // with a free error-event output slot on a dynamic workloop.
@@ -2007,7 +2233,34 @@ impl State {
             if regs.iter().any(|r| {
                 r.workloop == 0
                     && r.enabled
-                    && poll_readable_fd(process, r.ident as u32).is_some()
+                    && poll_readable_fd(process, r.ident as u32)
+                        .is_some_and(|(avail, is_eof)| is_eof || avail >= r.lowat)
+            }) {
+                return true;
+            }
+        }
+        if let Ok(regs) = self.vnode_watches.try_lock() {
+            if regs.iter().any(|r| {
+                if r.workloop != 0 || !r.enabled {
+                    return false;
+                }
+                let Some(cur) = snapshot_vnode(process, r.ident) else {
+                    return false;
+                };
+                let mut prev = r.snapshot;
+                diff_vnode_snapshot(&mut prev, cur, r.fflags) != 0
+            }) {
+                return true;
+            }
+        }
+        if let Ok(regs) = self.memstatus_watches.try_lock() {
+            if regs.iter().any(|r| {
+                if r.workloop != 0 || !r.enabled {
+                    return false;
+                }
+                let mut last = r.last_level;
+                let mut deliv = r.delivered_initial;
+                poll_memorystatus_note(r.fflags, &mut last, &mut deliv).is_some()
             }) {
                 return true;
             }
@@ -2096,6 +2349,9 @@ impl State {
                 let Some((avail, is_eof)) = poll_readable_fd(process, reg.ident as u32) else {
                     continue;
                 };
+                if !is_eof && avail < reg.lowat {
+                    continue;
+                }
                 let mut bytes = reg.raw_event;
                 bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
                 let mut flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
@@ -2106,6 +2362,58 @@ impl State {
                 bytes[10..12].copy_from_slice(&flags.to_le_bytes());
                 write_u64(&mut bytes, 32, avail);
                 if (flags & (0x0080 | EV_ONESHOT) != 0) || (is_eof && avail == 0 && (flags & 0x0020) != 0) {
+                    reg.enabled = false;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                return true;
+            }
+        }
+        if let Ok(mut regs) = self.vnode_watches.try_lock() {
+            for reg in regs.iter_mut() {
+                if reg.workloop != 0 || !reg.enabled {
+                    continue;
+                }
+                let Some(cur) = snapshot_vnode(process, reg.ident) else {
+                    continue;
+                };
+                let fired = diff_vnode_snapshot(&mut reg.snapshot, cur, reg.fflags);
+                if fired == 0 {
+                    continue;
+                }
+                let mut bytes = reg.raw_event;
+                bytes[8..10].copy_from_slice(&EVFILT_VNODE.to_le_bytes());
+                let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                    & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+                bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+                bytes[24..28].copy_from_slice(&fired.to_le_bytes());
+                write_u64(&mut bytes, 32, 0);
+                if flags & (0x0080 | EV_ONESHOT) != 0 {
+                    reg.enabled = false;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                return true;
+            }
+        }
+        if let Ok(mut regs) = self.memstatus_watches.try_lock() {
+            for reg in regs.iter_mut() {
+                if reg.workloop != 0 || !reg.enabled {
+                    continue;
+                }
+                let Some(fired) = poll_memorystatus_note(
+                    reg.fflags,
+                    &mut reg.last_level,
+                    &mut reg.delivered_initial,
+                ) else {
+                    continue;
+                };
+                let mut bytes = reg.raw_event;
+                bytes[8..10].copy_from_slice(&EVFILT_MEMORYSTATUS.to_le_bytes());
+                let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                    & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+                bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+                bytes[24..28].copy_from_slice(&fired.to_le_bytes());
+                write_u64(&mut bytes, 32, 0);
+                if flags & (0x0080 | EV_ONESHOT) != 0 {
                     reg.enabled = false;
                 }
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
@@ -3497,7 +3805,7 @@ mod tests {
                 // between sampling dq_state and reacquiring workloop_lock.
                 state = 0;
                 let note = UserNote::from_bytes(&race.event).unwrap();
-                if race.queue.apply_event(WL, note, &race.event).is_err() {
+                if race.queue.apply_event(None, WL, note, &race.event).is_err() {
                     return EFAULT;
                 }
             }
@@ -3523,7 +3831,7 @@ mod tests {
         process.host_context = std::ptr::from_ref(&race).cast();
         process.copy_in = Some(read_state);
         let note = UserNote::from_bytes(&event).unwrap();
-        process.workqueue.apply_event(WL, note, &event).unwrap();
+        process.workqueue.apply_event(Some(&process), WL, note, &event).unwrap();
         let mut out = [0u8; KEVENT_QOS_SIZE];
         unsafe {
             assert!(!hm_process_pop_workloop_event(&process, out.as_mut_ptr()));

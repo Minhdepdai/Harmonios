@@ -14,11 +14,28 @@ pub const FRONTBOARD_SERVICE_NAMES: &[&str] = &[
 ];
 
 const DEFAULT_SCENE_ID: &str = "sceneID:main";
-const DEFAULT_WIDTH: f64 = 1272.0;
-const DEFAULT_HEIGHT: f64 = 2860.0;
-const DEFAULT_SCALE: f64 = 3.5;
+const FALLBACK_WIDTH: f64 = 1179.0;
+const FALLBACK_HEIGHT: f64 = 2556.0;
+const FALLBACK_SCALE: f64 = 3.0;
 const DEFAULT_ORIENTATION: i64 = 1;
 const DEFAULT_LEVEL: f64 = 0.0;
+
+fn process_display_metrics(process: &Process) -> (f64, f64, f64) {
+    if process.display_width > 0 && process.display_height > 0 {
+        let scale = if process.display_scale.is_finite() && process.display_scale > 0.0 {
+            f64::from(process.display_scale)
+        } else {
+            FALLBACK_SCALE
+        };
+        (
+            f64::from(process.display_width),
+            f64::from(process.display_height),
+            scale,
+        )
+    } else {
+        (FALLBACK_WIDTH, FALLBACK_HEIGHT, FALLBACK_SCALE)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneRecord {
@@ -33,12 +50,18 @@ pub struct SceneRecord {
 }
 
 impl SceneRecord {
-    fn new(scene_id: String, transaction_token: u64) -> Self {
+    fn new(
+        scene_id: String,
+        width: f64,
+        height: f64,
+        scale: f64,
+        transaction_token: u64,
+    ) -> Self {
         Self {
             scene_id,
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-            scale: DEFAULT_SCALE,
+            width,
+            height,
+            scale,
             interface_orientation: DEFAULT_ORIENTATION,
             foreground: true,
             level: DEFAULT_LEVEL,
@@ -127,12 +150,16 @@ impl FrontBoardDaemonService {
     pub fn scene(&self, scene_id: &str) -> Option<SceneRecord> {
         self.scenes
             .lock()
-            .ok()
-            .and_then(|guard| guard.get(scene_id).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(scene_id)
+            .cloned()
     }
 
     pub fn scene_count(&self) -> usize {
-        self.scenes.lock().map(|guard| guard.len()).unwrap_or(0)
+        self.scenes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     fn is_bsxpc(payload: &[u8]) -> bool {
@@ -236,8 +263,9 @@ impl FrontBoardDaemonService {
         patch
     }
 
-    fn upsert_scene(&self, patch: ScenePatch) -> SceneRecord {
+    fn upsert_scene(&self, patch: ScenePatch, process: &Process) -> SceneRecord {
         let token = self.allocate_token();
+        let (default_width, default_height, default_scale) = process_display_metrics(process);
         let scene_id = patch
             .scene_id
             .unwrap_or_else(|| DEFAULT_SCENE_ID.to_string());
@@ -245,9 +273,9 @@ impl FrontBoardDaemonService {
             .scenes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let record = guard
-            .entry(scene_id.clone())
-            .or_insert_with(|| SceneRecord::new(scene_id, token));
+        let record = guard.entry(scene_id.clone()).or_insert_with(|| {
+            SceneRecord::new(scene_id, default_width, default_height, default_scale, token)
+        });
         if let Some(w) = patch.width {
             record.width = w;
         }
@@ -326,7 +354,7 @@ impl SystemService for FrontBoardDaemonService {
         let candidate = process.ports.construct(0x10).ok()?;
         match self
             .port
-            .compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(existing, candidate, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => Some(candidate),
             Err(existing) => {
@@ -372,7 +400,7 @@ impl SystemService for FrontBoardDaemonService {
         payload: &[u8],
         reply_port: u32,
         _remote_dest: u32,
-        _process: &Process,
+        process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<usize> {
         let _call = self.calls.fetch_add(1, Ordering::Relaxed);
@@ -393,20 +421,19 @@ impl SystemService for FrontBoardDaemonService {
 
         let cid_val = cid.unwrap_or(0);
         let reply_len = match sel_str.map(BsXpcSelector::parse) {
-            Some(BsXpcSelector::CreateScene) => {
+            Some(BsXpcSelector::CreateScene) | Some(BsXpcSelector::RequestScene) => {
                 let patch = Self::extract_patch(root);
-                let record = self.upsert_scene(patch);
+                let record = self.upsert_scene(patch, process);
                 Self::build_scene_reply(reply_buf, reply_port, cid_val, &record, true)
             }
             Some(BsXpcSelector::UpdateWithSettingsDiff) => {
                 let patch = Self::extract_patch(root);
-                let record = self.upsert_scene(patch);
+                let record = self.upsert_scene(patch, process);
                 Self::build_scene_reply(reply_buf, reply_port, cid_val, &record, false)
             }
-            Some(BsXpcSelector::RequestScene)
-            | Some(BsXpcSelector::SendActions)
-            | Some(BsXpcSelector::Other)
-            | None => Self::build_ack_reply(reply_buf, reply_port, cid_val),
+            Some(BsXpcSelector::SendActions) | Some(BsXpcSelector::Other) | None => {
+                Self::build_ack_reply(reply_buf, reply_port, cid_val)
+            }
         };
 
         reply_len.or_else(|| {
@@ -637,6 +664,46 @@ mod tests {
                 XpcDecoder::dictionary_get(corrupt_root, b"XPCErrorDescription").unwrap()
             ),
             Some("Connection invalid")
+        );
+    }
+
+    #[test]
+    fn create_scene_uses_process_display_dimensions_when_unpatched() {
+        let svc = FrontBoardDaemonService::new();
+        let mut proc = Process::new(10, 1, 10);
+        proc.display_width = 1206;
+        proc.display_height = 2622;
+        proc.display_scale = 3.0;
+
+        let payload = build_xpc_payload(|b| {
+            b.put_string(
+                b"bsxpc_SEL",
+                b"createSceneWithIdentity:parameters:transitionContext:completion:",
+            )
+            .expect("sel");
+            b.put_int64(b"bsxpc_CID", 11).expect("cid");
+            b.put_string(b"sceneID", b"sceneID:display-test")
+                .expect("sceneID");
+        });
+
+        let mut reply = [0u8; 1024];
+        let len = svc
+            .handle_xpc(&payload, 0x20, 0x30, &proc, &mut reply)
+            .expect("reply");
+        let root = XpcDecoder::parse_root(&reply[24..len]).expect("parse");
+        let bsxpc_0 = XpcDecoder::dictionary_get(root, b"bsxpc_0").expect("bsxpc_0");
+        let frame = XpcDecoder::dictionary_get(bsxpc_0, b"frame").expect("frame");
+        assert_eq!(
+            XpcDecoder::double(XpcDecoder::dictionary_get(frame, b"width").unwrap()),
+            Some(1206.0)
+        );
+        assert_eq!(
+            XpcDecoder::double(XpcDecoder::dictionary_get(frame, b"height").unwrap()),
+            Some(2622.0)
+        );
+        assert_eq!(
+            XpcDecoder::double(XpcDecoder::dictionary_get(bsxpc_0, b"scale").unwrap()),
+            Some(3.0)
         );
     }
 }

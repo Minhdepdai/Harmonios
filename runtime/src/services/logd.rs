@@ -493,11 +493,13 @@ impl SystemService for LogdService {
     fn can_handle_xpc(
         &self,
         _payload: &[u8],
-        remote_dest: u32,
+        _remote_dest: u32,
         _process: &Process,
-        connections: &[u32],
+        _connections: &[u32],
     ) -> bool {
-        connections.contains(&remote_dest)
+        // Routed directly via connection ownership recorded on `com.apple.logd*`
+        // bootstrap ports so generic logd handling never hijacks other services.
+        false
     }
 
     fn handle_xpc(

@@ -21,27 +21,14 @@ use crate::metal_objc::{
 pub const MAX_BINDING_SLOTS: usize = 32;
 pub const MAX_INLINE_BYTES: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BufferSlot {
     pub bound: bool,
     pub is_bytes: bool,
     pub handle: u64,
     pub offset: u64,
     pub inline_len: usize,
-    pub inline_bytes: Box<[u8; MAX_INLINE_BYTES]>,
-}
-
-impl Default for BufferSlot {
-    fn default() -> Self {
-        Self {
-            bound: false,
-            is_bytes: false,
-            handle: 0,
-            offset: 0,
-            inline_len: 0,
-            inline_bytes: Box::new([0u8; MAX_INLINE_BYTES]),
-        }
-    }
+    pub inline_bytes: Option<Box<[u8; MAX_INLINE_BYTES]>>,
 }
 
 impl BufferSlot {
@@ -66,7 +53,17 @@ impl BufferSlot {
         self.handle = 0;
         self.offset = 0;
         self.inline_len = len;
-        self.inline_bytes[..len].copy_from_slice(&data[..len]);
+        let storage = self
+            .inline_bytes
+            .get_or_insert_with(|| Box::new([0u8; MAX_INLINE_BYTES]));
+        storage[..len].copy_from_slice(&data[..len]);
+    }
+
+    pub fn inline_slice(&self) -> &[u8] {
+        match &self.inline_bytes {
+            Some(buf) => &buf[..self.inline_len],
+            None => &[],
+        }
     }
 }
 
@@ -178,11 +175,12 @@ impl RenderEncoderState {
             let vb = &self.v_buf[i];
             if vb.bound {
                 if vb.is_bytes {
+                    let bytes = vb.inline_slice();
                     let _ = unsafe {
                         hm_metal_objc_encoder_set_bytes(
                             new_enc_handle,
-                            vb.inline_bytes.as_ptr().cast(),
-                            vb.inline_len as u64,
+                            bytes.as_ptr().cast(),
+                            bytes.len() as u64,
                             idx,
                             0,
                         )
@@ -196,11 +194,12 @@ impl RenderEncoderState {
             let fb = &self.f_buf[i];
             if fb.bound {
                 if fb.is_bytes {
+                    let bytes = fb.inline_slice();
                     let _ = unsafe {
                         hm_metal_objc_encoder_set_bytes(
                             new_enc_handle,
-                            fb.inline_bytes.as_ptr().cast(),
-                            fb.inline_len as u64,
+                            bytes.as_ptr().cast(),
+                            bytes.len() as u64,
                             idx,
                             1,
                         )
@@ -271,6 +270,7 @@ mod tests {
         let payload = [1u8, 2, 3, 4, 5];
         st.v_buf[2].set_bytes(&payload);
         assert!(st.v_buf[2].bound && st.v_buf[2].is_bytes);
-        assert_eq!(&st.v_buf[2].inline_bytes[..5], &payload);
+        assert_eq!(st.v_buf[2].inline_slice(), &payload);
+        assert!(st.v_buf[0].inline_bytes.is_none());
     }
 }

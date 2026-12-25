@@ -24,20 +24,19 @@ const CS_OPS_TEAMID: u64 = 14;
 const CS_OPS_DER_ENTITLEMENTS_BLOB: u64 = 16;
 const CS_OPS_VALIDATION_CATEGORY: u64 = 17;
 
-#[cfg(test)]
 const CS_VALID: u32 = 0x0000_0001;
-#[cfg(test)]
+const CS_ENTITLEMENTS_VALIDATED: u32 = 0x0000_4000;
 const CS_SIGNED: u32 = 0x2000_0000;
-const CS_SIMULATOR_PLATFORM_FLAGS: u32 = 0x0000_0001 // CS_VALID
+const CS_SIMULATOR_PLATFORM_FLAGS: u32 = CS_VALID
     | 0x0000_0100 // CS_HARD
     | 0x0000_0200 // CS_KILL
     | 0x0000_0800 // CS_RESTRICT
     | 0x0000_1000 // CS_ENFORCEMENT
     | 0x0000_2000 // CS_REQUIRE_LV
-    | 0x0000_4000 // CS_ENTITLEMENTS_VALIDATED
+    | CS_ENTITLEMENTS_VALIDATED
     | 0x0200_0000 // CS_DYLD_PLATFORM
     | 0x0400_0000 // CS_PLATFORM_BINARY
-    | 0x2000_0000; // CS_SIGNED
+    | CS_SIGNED;
 
 #[derive(Default)]
 struct ParsedCodeSig {
@@ -410,6 +409,25 @@ pub(crate) fn has_embedded_sandbox_profile(process: &Process, guest_path: &str) 
     false
 }
 
+fn is_platform_binary_path(guest_path: &str) -> bool {
+    guest_path.starts_with("/sbin/")
+        || guest_path.starts_with("/bin/")
+        || guest_path.starts_with("/usr/")
+        || guest_path.starts_with("/System/")
+        || guest_path.starts_with("/Applications/")
+}
+
+fn process_executable_path(process: &Process) -> String {
+    if process.executable.is_null() || process.executable_len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(process.executable.cast::<u8>(), process.executable_len)
+    };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn fallback_system_identity(guest_path: &str) -> Option<String> {
     if !(guest_path.starts_with("/sbin/")
         || guest_path.starts_with("/bin/")
@@ -462,6 +480,8 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
         entry.executable
     } else if target_pid == process.pid && target_pid == 1 {
         "/sbin/launchd".to_string()
+    } else if target_pid == process.pid {
+        process_executable_path(process)
     } else {
         return Some(Errno::Esrch.code());
     };
@@ -472,7 +492,19 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
             if usize_cap < 4 {
                 Errno::Erange.code()
             } else {
-                let flags = CS_SIMULATOR_PLATFORM_FLAGS.to_le_bytes();
+                let status_flags = if is_platform_binary_path(&guest_path) {
+                    CS_SIMULATOR_PLATFORM_FLAGS
+                } else {
+                    let mut flags = CS_VALID | CS_SIGNED;
+                    if !guest_path.is_empty() {
+                        let sig = sig_for_path(process, &guest_path);
+                        if sig.ents.is_some() || sig.der.is_some() {
+                            flags |= CS_ENTITLEMENTS_VALIDATED;
+                        }
+                    }
+                    flags
+                };
+                let flags = status_flags.to_le_bytes();
                 if unsafe { write(process.host_context, uaddr, flags.as_ptr(), 4) } == 0 {
                     0
                 } else {

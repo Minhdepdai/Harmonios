@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_diagnostics.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,14 +30,15 @@ struct GuestSurfaceState {
     std::vector<MappedNativeBuffer> mappedBuffers;
 
     // Zero-copy Vulkan VK_OHOS_surface swapchain state. Guarded by
-    // swapchainMutex (always acquired outside `mutex`).
+    // swapchainMutex (strict lock order: mutex -> swapchainMutex).
     std::mutex swapchainMutex;
     uint64_t swapchainHandle = 0;
     void *swapchainWindow = nullptr;
     uint32_t swapchainWidth = 0;
     uint32_t swapchainHeight = 0;
     bool swapchainUsed = false;
-    bool swapchainFailed = false;
+    std::atomic<bool> swapchainFailed {false};
+    std::atomic<uint64_t> surfaceGen {0};
     void (*destroySwapchain)(uint64_t) = nullptr;
     void (*releaseSwapchainWindow)(void *) = nullptr;
 

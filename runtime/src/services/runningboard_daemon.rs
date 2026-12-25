@@ -5,10 +5,12 @@ use crate::xpc::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 const TASK_STATE_RUNNING: i64 = 4;
 const DEBUG_STATE_NONE: i64 = 0;
+const TERMINATION_RESISTANCE_NON_IDLE: i64 = 40;
+const MOBILE_EUID: i64 = 501;
 
 /// Active RunningBoard assertion tracked by [`RunningBoardDaemonService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +26,7 @@ pub struct RbsAssertion {
 pub struct RunningBoardDaemonService {
     port: AtomicU32,
     next_assertion_id: AtomicU64,
-    assertions: Mutex<HashMap<u64, RbsAssertion>>,
+    assertions: RwLock<HashMap<u64, RbsAssertion>>,
 }
 
 impl Default for RunningBoardDaemonService {
@@ -38,13 +40,13 @@ impl RunningBoardDaemonService {
         Self {
             port: AtomicU32::new(0),
             next_assertion_id: AtomicU64::new(1),
-            assertions: Mutex::new(HashMap::new()),
+            assertions: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn active_assertion_count(&self) -> usize {
         self.assertions
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
     }
@@ -86,6 +88,8 @@ impl RunningBoardDaemonService {
             if candidate.kind == XPC_TYPE_DICTIONARY {
                 if let Some(id) = XpcDecoder::dictionary_get(candidate, b"assertion-identifier")
                     .or_else(|| XpcDecoder::dictionary_get(candidate, b"identifier"))
+                    .or_else(|| XpcDecoder::dictionary_get(candidate, b"id"))
+                    .or_else(|| XpcDecoder::dictionary_get(candidate, b"rbs_assertion_id"))
                     .and_then(XpcDecoder::integer)
                 {
                     return Some(id);
@@ -132,12 +136,13 @@ impl RunningBoardDaemonService {
             target_pid,
         };
         self.assertions
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, assertion);
 
         let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
         rb.put_uint64(b"assertion-identifier", id)?;
+        rb.put_uint64(b"return-value", id)?;
         rb.put_int64(b"error", 0)?;
         rb.finish()
     }
@@ -152,7 +157,7 @@ impl RunningBoardDaemonService {
         let removed = Self::extract_assertion_id(arg0, arg1)
             .and_then(|id| {
                 self.assertions
-                    .lock()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id)
             })
@@ -169,11 +174,38 @@ impl RunningBoardDaemonService {
         process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<usize> {
-        let mut nested_buf = [0u8; 256];
+        let mut nested_buf = [0u8; 384];
         let mut nested = XpcDictValueBuilder::new(&mut nested_buf)?;
         nested.put_int64(b"taskState", TASK_STATE_RUNNING)?;
+        nested.put_int64(b"task-state", TASK_STATE_RUNNING)?;
         nested.put_int64(b"debugState", DEBUG_STATE_NONE)?;
+        nested.put_int64(b"debug-state", DEBUG_STATE_NONE)?;
         nested.put_int64(b"process-identifier", i64::from(process.pid))?;
+        nested.put_int64(b"pid", i64::from(process.pid))?;
+        nested.put_int64(b"terminationResistance", TERMINATION_RESISTANCE_NON_IDLE)?;
+        let nested_len = nested.finish();
+
+        let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
+        rb.put_raw_value(b"return-value", &nested_buf[..nested_len])?;
+        rb.put_int64(b"error", 0)?;
+        rb.finish()
+    }
+
+    fn handle_process_handle_query(
+        reply_port: u32,
+        process: &Process,
+        reply_buf: &mut [u8],
+    ) -> Option<usize> {
+        let mut nested_buf = [0u8; 384];
+        let mut nested = XpcDictValueBuilder::new(&mut nested_buf)?;
+        nested.put_int64(b"pid", i64::from(process.pid))?;
+        nested.put_int64(b"process-identifier", i64::from(process.pid))?;
+        nested.put_int64(b"taskState", TASK_STATE_RUNNING)?;
+        nested.put_int64(b"task-state", TASK_STATE_RUNNING)?;
+        nested.put_int64(b"debugState", DEBUG_STATE_NONE)?;
+        nested.put_int64(b"debug-state", DEBUG_STATE_NONE)?;
+        nested.put_int64(b"euid", MOBILE_EUID)?;
+        nested.put_bool(b"isReported", true)?;
         let nested_len = nested.finish();
 
         let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
@@ -185,6 +217,20 @@ impl RunningBoardDaemonService {
     fn handle_limitations_query(reply_port: u32, reply_buf: &mut [u8]) -> Option<usize> {
         let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
         rb.put_empty_array(b"return-value")?;
+        rb.put_int64(b"error", 0)?;
+        rb.finish()
+    }
+
+    fn handle_empty_dict_ok(reply_port: u32, reply_buf: &mut [u8]) -> Option<usize> {
+        let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
+        rb.put_empty_dict(b"return-value")?;
+        rb.put_int64(b"error", 0)?;
+        rb.finish()
+    }
+
+    fn handle_bool_ok(reply_port: u32, value: bool, reply_buf: &mut [u8]) -> Option<usize> {
+        let mut rb = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
+        rb.put_bool(b"return-value", value)?;
         rb.put_int64(b"error", 0)?;
         rb.finish()
     }
@@ -214,7 +260,7 @@ impl SystemService for RunningBoardDaemonService {
         let candidate = process.ports.construct(0x10).ok()?;
         match self
             .port
-            .compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(existing, candidate, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => Some(candidate),
             Err(existing) => {
@@ -286,16 +332,41 @@ impl SystemService for RunningBoardDaemonService {
             "handshakeWithRequest:" | "handshake" => {
                 self.handle_handshake(reply_port, process, reply_buf)
             }
-            "acquireAssertion:error:" | "acquireAssertion:" => {
+            "acquireAssertion:error:"
+            | "acquireAssertion:"
+            | "acquireAssertionWithDescriptor:error:" => {
                 self.handle_acquire_assertion(arg0, reply_port, process, reply_buf)
             }
-            "invalidateAssertion:" | "invalidateAssertionWithIdentifier:" => {
+            "invalidateAssertion:"
+            | "invalidateAssertion:error:"
+            | "invalidateAssertionWithIdentifier:"
+            | "invalidateAssertionWithIdentifier:error:" => {
                 self.handle_invalidate_assertion(arg0, arg1, reply_port, reply_buf)
             }
-            "statesForPredicate:descriptor:error:" => {
+            "statesForPredicate:descriptor:error:"
+            | "statesForPredicate:withDescriptor:error:" => {
                 Self::handle_states_query(reply_port, process, reply_buf)
             }
-            "limitationsForInstance:error:" => Self::handle_limitations_query(reply_port, reply_buf),
+            "handleForKey:fetchIfNeeded:"
+            | "handleForPredicate:error:"
+            | "handleForIdentifier:error:" => {
+                Self::handle_process_handle_query(reply_port, process, reply_buf)
+            }
+            "limitationsForInstance:error:"
+            | "preventLaunchPredicatesWithError:"
+            | "busyExtensionInstancesFromSet:error:" => {
+                Self::handle_limitations_query(reply_port, reply_buf)
+            }
+            "infoPlistResultForInstance:forKeys:error:"
+            | "assertionDescriptorsByPidWithFlattenedAttributes:error:"
+            | "lastExitContextForInstance:error:" => {
+                Self::handle_empty_dict_ok(reply_port, reply_buf)
+            }
+            "isIdentityAnAngel:" => Self::handle_bool_ok(reply_port, false, reply_buf),
+            "subscribeToProcessStateChangesWithConfiguration:error:"
+            | "subscribeToProcessDeath:handler:" => {
+                Self::handle_bool_ok(reply_port, true, reply_buf)
+            }
             "hostPidForProcess:error:" => {
                 Self::handle_host_pid_query(reply_port, process, reply_buf)
             }
@@ -578,5 +649,68 @@ mod tests {
             XpcDecoder::dictionary_get(root, b"__RBSXPCError__").and_then(XpcDecoder::int64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn process_handle_queries_and_invalidate_error_selector() {
+        let proc = Process::new(202, 1, 202);
+        let svc = RunningBoardDaemonService::new();
+        let mut reply_buf = [0u8; 512];
+
+        for sel in [
+            b"handleForIdentifier:error:".as_slice(),
+            b"handleForPredicate:error:".as_slice(),
+            b"handleForKey:fetchIfNeeded:".as_slice(),
+        ] {
+            let req = build_rbs_request(sel, None);
+            let len = svc
+                .handle_xpc(&req, 0x203, 0x103, &proc, &mut reply_buf)
+                .expect("handle reply");
+            let root = XpcDecoder::parse_root(&reply_buf[24..len]).expect("parse");
+            assert_eq!(
+                XpcDecoder::dictionary_get(root, b"error").and_then(XpcDecoder::int64),
+                Some(0)
+            );
+            let ret = XpcDecoder::dictionary_get(root, b"return-value").expect("return-value");
+            assert_eq!(
+                XpcDecoder::dictionary_get(ret, b"pid").and_then(XpcDecoder::int64),
+                Some(202)
+            );
+            assert_eq!(
+                XpcDecoder::dictionary_get(ret, b"taskState").and_then(XpcDecoder::int64),
+                Some(TASK_STATE_RUNNING)
+            );
+            assert_eq!(
+                XpcDecoder::dictionary_get(ret, b"isReported").and_then(XpcDecoder::bool_val),
+                Some(true)
+            );
+        }
+
+        // Acquire and invalidate via invalidateAssertion:error:
+        let acq = build_rbs_request(b"acquireAssertionWithDescriptor:error:", None);
+        let acq_len = svc
+            .handle_xpc(&acq, 0x203, 0x103, &proc, &mut reply_buf)
+            .expect("acquire");
+        let acq_root = XpcDecoder::parse_root(&reply_buf[24..acq_len]).expect("parse acq");
+        let id = XpcDecoder::dictionary_get(acq_root, b"return-value")
+            .and_then(XpcDecoder::uint64)
+            .expect("return-value id");
+        assert_eq!(svc.active_assertion_count(), 1);
+
+        let mut inv_buf = [0u8; 256];
+        let mut ib = XpcReplyBuilder::new_simple(&mut inv_buf, 0x103).expect("ib");
+        ib.put_string(b"rbs_selector", b"invalidateAssertion:error:")
+            .expect("sel");
+        ib.put_uint64(b"rbs_argument_0", id).expect("id");
+        let inv_req_len = ib.finish().expect("finish");
+        let inv_len = svc
+            .handle_xpc(&inv_buf[24..inv_req_len], 0x203, 0x103, &proc, &mut reply_buf)
+            .expect("inv");
+        let inv_root = XpcDecoder::parse_root(&reply_buf[24..inv_len]).expect("parse inv");
+        assert_eq!(
+            XpcDecoder::dictionary_get(inv_root, b"error").and_then(XpcDecoder::int64),
+            Some(0)
+        );
+        assert_eq!(svc.active_assertion_count(), 0);
     }
 }

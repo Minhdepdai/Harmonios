@@ -13,7 +13,7 @@ use super::abi::{Errno, Syscall};
 use super::{vpm_proc, Process, TrapFrame};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 const DARWIN_O_ACCMODE: u32 = 0x0003;
@@ -29,6 +29,7 @@ const SEM_HANDLE_BASE: u64 = 0x5345_0000;
 
 struct PosixSemObject {
     value: AtomicU32,
+    waiters: AtomicU32,
     wait_lock: Mutex<()>,
     cv: Condvar,
 }
@@ -40,10 +41,10 @@ struct SemRegistry {
     handles: HashMap<(u32, u64), Arc<PosixSemObject>>,
 }
 
-static SEM_REGISTRY: OnceLock<Mutex<SemRegistry>> = OnceLock::new();
+static SEM_REGISTRY: OnceLock<RwLock<SemRegistry>> = OnceLock::new();
 
-fn sem_registry() -> &'static Mutex<SemRegistry> {
-    SEM_REGISTRY.get_or_init(|| Mutex::new(SemRegistry::default()))
+fn sem_registry() -> &'static RwLock<SemRegistry> {
+    SEM_REGISTRY.get_or_init(|| RwLock::new(SemRegistry::default()))
 }
 
 fn posix_shm_dir() -> String {
@@ -62,7 +63,7 @@ pub fn reset_for_boot() {
     }
     let _ = std::fs::create_dir_all(&dir);
     if let Some(reg) = SEM_REGISTRY.get() {
-        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = reg.write().unwrap_or_else(|e| e.into_inner());
         guard.named.clear();
         guard.handles.clear();
     }
@@ -71,7 +72,7 @@ pub fn reset_for_boot() {
 /// Release any open `sem_t*` handles held by `pid` on process exit.
 pub fn cleanup_process(pid: u32) {
     if let Some(reg) = SEM_REGISTRY.get() {
-        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = reg.write().unwrap_or_else(|e| e.into_inner());
         guard.handles.retain(|&(owner_pid, _), _| owner_pid != pid);
     }
 }
@@ -228,7 +229,7 @@ fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
         return process.complete_bsd_errno(frame, Errno::Einval);
     }
 
-    let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = sem_registry().write().unwrap_or_else(|e| e.into_inner());
     let obj = if let Some(existing) = reg.named.get(&safe).cloned() {
         if create && excl {
             return process.complete_bsd_errno(frame, Errno::Eexist);
@@ -237,6 +238,7 @@ fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
     } else if create {
         let created = Arc::new(PosixSemObject {
             value: AtomicU32::new(init_val as u32),
+            waiters: AtomicU32::new(0),
             wait_lock: Mutex::new(()),
             cv: Condvar::new(),
         });
@@ -254,7 +256,7 @@ fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
 
 fn dispatch_sem_close(process: &Process, frame: &mut TrapFrame) -> bool {
     let handle = frame.arguments[0];
-    let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = sem_registry().write().unwrap_or_else(|e| e.into_inner());
     if reg.handles.remove(&(process.pid, handle)).is_some() {
         process.complete_bsd_ok(frame, 0)
     } else {
@@ -267,7 +269,7 @@ fn dispatch_sem_unlink(process: &Process, frame: &mut TrapFrame) -> bool {
         Ok(s) => s,
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
-    let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = sem_registry().write().unwrap_or_else(|e| e.into_inner());
     if reg.named.remove(&safe).is_some() {
         process.complete_bsd_ok(frame, 0)
     } else {
@@ -276,7 +278,7 @@ fn dispatch_sem_unlink(process: &Process, frame: &mut TrapFrame) -> bool {
 }
 
 fn lookup_sem_handle(pid: u32, handle: u64) -> Option<Arc<PosixSemObject>> {
-    let reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = sem_registry().read().unwrap_or_else(|e| e.into_inner());
     reg.handles.get(&(pid, handle)).cloned()
 }
 
@@ -291,14 +293,19 @@ fn dispatch_sem_post(process: &Process, frame: &mut TrapFrame) -> bool {
         }
         match sem
             .value
-            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::Acquire)
         {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
     }
-    let _g = sem.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
-    sem.cv.notify_one();
+    // Fast path: skip locking wait_lock and condvar syscall when no waiter is parked.
+    if sem.waiters.load(Ordering::SeqCst) != 0 {
+        {
+            let _g = sem.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        sem.cv.notify_one();
+    }
     process.complete_bsd_ok(frame, 0)
 }
 
@@ -331,9 +338,11 @@ fn dispatch_sem_wait(process: &Process, frame: &mut TrapFrame, try_only: bool) -
         }
         {
             let guard = sem.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if sem.value.load(Ordering::Acquire) == 0 && !process.stopping.load(Ordering::Acquire) {
+            sem.waiters.fetch_add(1, Ordering::SeqCst);
+            if sem.value.load(Ordering::SeqCst) == 0 && !process.stopping.load(Ordering::Acquire) {
                 let _ = sem.cv.wait_timeout(guard, Duration::from_millis(200));
             }
+            sem.waiters.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some((_, enter)) = hooks {
             unsafe { enter() };

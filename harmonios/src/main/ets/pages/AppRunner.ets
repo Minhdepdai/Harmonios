@@ -1,4 +1,5 @@
 import { application, common, Want } from '@kit.AbilityKit';
+import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
@@ -6,6 +7,19 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
+import {
+  dispatchOutboundUrl,
+  presentHarmonyDocumentPicker,
+  presentHarmonyPhotoPicker,
+  presentHarmonyShareSheet,
+  readSystemPasteboardText,
+  requestHarmonyPermission,
+  ShareBridgeItem,
+  writeSystemPasteboardText
+} from 'hmruntime';
+
+const IME_SENTINEL_PRIMARY: string = '\u200B';
+const IME_SENTINEL_ALT: string = '\u200C';
 
 class GuestSurfaceController extends XComponentController {
   private resized: () => void;
@@ -99,6 +113,64 @@ interface StagingMarker {
   bytes: number;
 }
 
+interface PasteboardBridgeState {
+  text: string;
+  guestSeq: number;
+}
+
+interface NativeBridgeRuntimeExports extends RuntimeExports {
+  pollGuestSessionWebSheet?: (handle: number) => string;
+  postGuestSessionWebSheetResult?: (handle: number, requestId: number, cancelled: boolean, callbackUrl: string) => boolean;
+  pollGuestSessionPhotoPicker?: (handle: number) => string;
+  postGuestSessionPhotoPickerResult?: (handle: number, requestId: number, cancelled: boolean, pathsJson: string) => boolean;
+  requestGuestSessionPermission?: (handle: number, permissionKey: string) => number;
+  pollGuestSessionPermission?: (handle: number) => string;
+  postGuestSessionPermissionResult?: (handle: number, requestId: number, granted: boolean, status: number) => boolean;
+  getGuestSessionPermissionStatus?: (handle: number, permissionKey: string) => number;
+  setGuestPasteboardText?: (text: string) => boolean;
+  getGuestPasteboardText?: () => string;
+  getGuestPasteboardState?: () => PasteboardBridgeState;
+}
+
+interface OutboundRoutePayload {
+  url?: string;
+  bundleId?: string;
+}
+
+interface SharePollPayload {
+  id: number;
+  dataRoot?: string;
+  items?: ShareBridgeItem[];
+}
+
+interface DocPickerPollPayload {
+  id: number;
+  multiple?: boolean;
+  dataRoot?: string;
+}
+
+interface PhotoPickerPollPayload {
+  id: number;
+  kind?: string;
+  multiple?: boolean;
+  selectionLimit?: number;
+  maxCount?: number;
+  mediaType?: string;
+  dataRoot?: string;
+}
+
+interface WebSheetPollPayload {
+  id: number;
+  url?: string;
+  callbackScheme?: string;
+  isAuth?: boolean;
+}
+
+interface PermissionPollPayload {
+  id: number;
+  permission?: string;
+}
+
 @Entry({ useSharedStorage: true })
 @Component
 struct AppRunner {
@@ -151,6 +223,113 @@ struct AppRunner {
   private lastStatusBarStyle: number = -1;
   private lastOrientationMask: number = 0;
   private guestExitHandled: boolean = false;
+  private imePollTimer: number = -1;
+  private imeAttached: boolean = false;
+  private imeFocusGen: number = 0;
+  private imeSuppressChange: boolean = false;
+  private imeSentinel: string = IME_SENTINEL_PRIMARY;
+  private imeController: TextInputController = new TextInputController();
+  @State private imeText: string = '';
+  private imePrevText: string = '';
+
+  // Native iOS <-> HarmonyOS bridge state (1-process Standalone App mode)
+  private guestDataRoot: string = '';
+  private nativeBridgeTimer: number = -1;
+  private shareBusy: boolean = false;
+  private docPickerBusy: boolean = false;
+  private photoPickerBusy: boolean = false;
+  private permBusy: boolean = false;
+  private lastGuestPasteboardSeq: number = 0;
+  private lastHostPasteboardText: string = '';
+  private lastHostPasteboardCheckMs: number = 0;
+  private pendingIncomingOpenUrl: string = '';
+
+  // In-App Browser / OAuth Popup Sheet (SFSafariViewController & ASWebAuthenticationSession)
+  @State private webSheetVisible: boolean = false;
+  @State private webSheetUrl: string = '';
+  @State private webSheetDisplayUrl: string = '';
+  @State private webSheetTitle: string = '';
+  @State private webSheetProgress: number = 0;
+  @State private webSheetCanGoBack: boolean = false;
+  @State private webSheetCanGoForward: boolean = false;
+  @State private webSheetIsAuth: boolean = false;
+  private webSheetReqId: number = 0;
+  private webSheetCallbackScheme: string = '';
+  private webSheetController: webview.WebviewController = new webview.WebviewController();
+  private webSheetAttached: boolean = false;
+
+  private stripImeSentinels(text: string): string {
+    return text.split(IME_SENTINEL_PRIMARY).join('').split(IME_SENTINEL_ALT).join('');
+  }
+
+  private hasImeSentinel(text: string): boolean {
+    return text.indexOf(IME_SENTINEL_PRIMARY) >= 0 || text.indexOf(IME_SENTINEL_ALT) >= 0;
+  }
+
+  private armImeSentinel(): void {
+    this.imeSentinel = this.imeSentinel === IME_SENTINEL_PRIMARY ? IME_SENTINEL_ALT : IME_SENTINEL_PRIMARY;
+    this.imeSuppressChange = true;
+    this.imeText = this.imeSentinel;
+    try {
+      this.imeController.caretPosition(this.imeSentinel.length);
+    } catch (_) {}
+  }
+
+  private syncGuestIme(): void {
+    if (this.managedHandle <= 0 || this.isProjectedMode) return;
+    const pollGen = this.imeFocusGen;
+    let focused = false;
+    try {
+      focused = this.ensureRuntime().getGuestSessionTextFocus?.(this.managedHandle) ?? false;
+    } catch (_) {
+      return;
+    }
+    if (pollGen !== this.imeFocusGen) return;
+    if (focused && !this.imeAttached) {
+      this.imeFocusGen += 1;
+      const attachGen = this.imeFocusGen;
+      this.imeAttached = true;
+      this.imePrevText = '';
+      this.armImeSentinel();
+      try {
+        this.getUIContext().getFocusController().requestFocus('guestImeInput');
+        try {
+          this.imeController.caretPosition(this.imeSentinel.length);
+        } catch (_) {}
+        hilog.info(0x484d, 'AppRunner', 'IME requested focus for guestImeInput');
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'IME requestFocus failed: %{public}s', String(err));
+        if (this.imeFocusGen === attachGen) {
+          this.imeAttached = false;
+          this.imeSuppressChange = false;
+        }
+      }
+    } else if (!focused && this.imeAttached) {
+      this.imeFocusGen += 1;
+      this.imeAttached = false;
+      this.imePrevText = '';
+      this.imeSuppressChange = false;
+      try {
+        this.getUIContext().getFocusController().clearFocus();
+      } catch (_) {}
+    }
+  }
+
+  private stopGuestIme(): void {
+    this.imeFocusGen += 1;
+    if (this.imePollTimer >= 0) {
+      clearInterval(this.imePollTimer);
+      this.imePollTimer = -1;
+    }
+    this.imePrevText = '';
+    this.imeSuppressChange = false;
+    if (this.imeAttached) {
+      this.imeAttached = false;
+      try {
+        this.getUIContext().getFocusController().clearFocus();
+      } catch (_) {}
+    }
+  }
 
   private formatElapsedMs(ms: number): string {
     const clamped = Math.max(0, Math.round(ms));
@@ -317,6 +496,8 @@ struct AppRunner {
 
   aboutToDisappear(): void {
     this.stopLaunchTimer();
+    this.stopGuestIme();
+    this.stopNativeBridgePoller();
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
     if (this.projectedStatusTimer >= 0) clearInterval(this.projectedStatusTimer);
@@ -325,6 +506,342 @@ struct AppRunner {
     this.projectedOrientTimer = -1;
     this.releaseProjectedWindow();
     this.releaseSplashImages();
+  }
+
+  onBackPress(): boolean {
+    if (this.webSheetVisible) {
+      if (this.webSheetAttached) {
+        try {
+          if (this.webSheetController.accessBackward()) {
+            this.webSheetController.backward();
+            this.refreshWebSheetNavState();
+            return true;
+          }
+        } catch (_) {}
+      }
+      this.dismissWebSheet(true, '');
+      return true;
+    }
+    return false;
+  }
+
+  private getBridgeRuntime(): NativeBridgeRuntimeExports | undefined {
+    return this.runtime as NativeBridgeRuntimeExports | undefined;
+  }
+
+  private captureAndDeliverWantOpenUrl(): void {
+    const params = this.currentWant?.parameters;
+    const rawParam = params?.['openUrl'];
+    const paramUrl = rawParam !== undefined ? String(rawParam).trim() : '';
+    const uriUrl = this.currentWant?.uri ? String(this.currentWant.uri).trim() : '';
+    const incomingUrl = paramUrl.length > 0 ? paramUrl : uriUrl;
+    if (incomingUrl.length > 0) {
+      this.pendingIncomingOpenUrl = incomingUrl;
+    }
+    if (this.pendingIncomingOpenUrl.length > 0 && this.managedHandle > 0 && !this.isProjectedMode) {
+      const url = this.pendingIncomingOpenUrl;
+      this.pendingIncomingOpenUrl = '';
+      try {
+        this.ensureRuntime().postGuestSessionOpenUrl(this.managedHandle, url);
+        hilog.info(0x484d, 'AppRunner', 'Delivered incoming openUrl to guest handle=%{public}d url=%{public}s',
+          this.managedHandle, url);
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'postGuestSessionOpenUrl failed: %{public}s', String(err));
+      }
+    }
+  }
+
+  private syncHostPasteboardToGuest(): void {
+    const rt = this.getBridgeRuntime();
+    if (!rt || !rt.setGuestPasteboardText) return;
+    try {
+      const text = readSystemPasteboardText();
+      if (text.length > 0 && text !== this.lastHostPasteboardText) {
+        this.lastHostPasteboardText = text;
+        rt.setGuestPasteboardText(text);
+      }
+    } catch (_) {}
+  }
+
+  private syncGuestPasteboardToHost(): void {
+    const rt = this.getBridgeRuntime();
+    if (!rt || !rt.getGuestPasteboardState) return;
+    try {
+      const state = rt.getGuestPasteboardState();
+      if (state && state.guestSeq > this.lastGuestPasteboardSeq) {
+        this.lastGuestPasteboardSeq = state.guestSeq;
+        this.lastHostPasteboardText = state.text;
+        writeSystemPasteboardText(state.text);
+      }
+    } catch (_) {}
+  }
+
+  private startNativeBridgePoller(): void {
+    this.stopNativeBridgePoller();
+    this.syncHostPasteboardToGuest();
+    this.captureAndDeliverWantOpenUrl();
+    this.nativeBridgeTimer = setInterval(() => {
+      this.pollNativeBridges();
+    }, 150);
+  }
+
+  private stopNativeBridgePoller(): void {
+    if (this.nativeBridgeTimer >= 0) {
+      clearInterval(this.nativeBridgeTimer);
+      this.nativeBridgeTimer = -1;
+    }
+  }
+
+  private pollNativeBridges(): void {
+    if (this.managedHandle <= 0 || this.isProjectedMode) return;
+    const rt = this.getBridgeRuntime();
+    if (!rt) return;
+    const handle = this.managedHandle;
+    const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+
+    // 1. Outbound URLs / cross-app links (UIApplication.openURL: / LSApplicationWorkspace)
+    if (rt.pollGuestSessionOutboundRoute) {
+      try {
+        const rawRoute = rt.pollGuestSessionOutboundRoute(handle);
+        if (rawRoute && rawRoute.length > 0) {
+          const route = JSON.parse(rawRoute) as OutboundRoutePayload;
+          const url = route.url ?? '';
+          const bid = route.bundleId ?? '';
+          if (url.length > 0 || bid.length > 0) {
+            dispatchOutboundUrl(hostCtx, url, bid);
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionOutboundRoute error: %{public}s', String(err));
+      }
+    }
+
+    // 2. In-App Web / OAuth Sheet (SFSafariViewController / ASWebAuthenticationSession)
+    if (!this.webSheetVisible && rt.pollGuestSessionWebSheet) {
+      try {
+        const rawSheet = rt.pollGuestSessionWebSheet(handle);
+        if (rawSheet && rawSheet.length > 0) {
+          const req = JSON.parse(rawSheet) as WebSheetPollPayload;
+          const targetUrl = (req.url ?? '').trim();
+          if (req.id > 0 && targetUrl.length > 0) {
+            this.openWebSheet(req.id, targetUrl, (req.callbackScheme ?? '').trim().toLowerCase(), Boolean(req.isAuth));
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionWebSheet error: %{public}s', String(err));
+      }
+    }
+
+    // 3. System Share Sheet (UIActivityViewController)
+    if (!this.shareBusy) {
+      try {
+        const rawShare = rt.pollGuestSessionShare(handle);
+        if (rawShare && rawShare.length > 0) {
+          const req = JSON.parse(rawShare) as SharePollPayload;
+          if (req.id > 0) {
+            this.shareBusy = true;
+            const items = req.items ?? [];
+            presentHarmonyShareSheet(hostCtx, items).then((completed: boolean) => {
+              try {
+                rt.postGuestSessionShareResult(handle, req.id, completed);
+              } catch (_) {}
+            }).catch(() => {
+              try {
+                rt.postGuestSessionShareResult(handle, req.id, false);
+              } catch (_) {}
+            }).finally(() => {
+              this.shareBusy = false;
+            });
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionShare error: %{public}s', String(err));
+      }
+    }
+
+    // 4. Local Document / File Picker (UIDocumentPickerViewController / UIDocumentBrowserViewController)
+    if (!this.docPickerBusy) {
+      try {
+        const rawPicker = rt.pollGuestSessionDocumentPicker(handle);
+        if (rawPicker && rawPicker.length > 0) {
+          const req = JSON.parse(rawPicker) as DocPickerPollPayload;
+          if (req.id > 0) {
+            this.docPickerBusy = true;
+            const dataRoot = (req.dataRoot && req.dataRoot.length > 0) ? req.dataRoot : this.guestDataRoot;
+            presentHarmonyDocumentPicker(hostCtx, Boolean(req.multiple), dataRoot, req.id).then((paths: Array<string>) => {
+              try {
+                rt.postGuestSessionDocumentPickerResult(handle, req.id, paths.length === 0, JSON.stringify(paths));
+              } catch (_) {}
+            }).catch(() => {
+              try {
+                rt.postGuestSessionDocumentPickerResult(handle, req.id, true, '[]');
+              } catch (_) {}
+            }).finally(() => {
+              this.docPickerBusy = false;
+            });
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionDocumentPicker error: %{public}s', String(err));
+      }
+    }
+
+    // 5. HarmonyOS Device Photo Gallery Picker (PHPickerViewController / UIImagePickerController)
+    if (!this.photoPickerBusy && rt.pollGuestSessionPhotoPicker && rt.postGuestSessionPhotoPickerResult) {
+      try {
+        const rawPhoto = rt.pollGuestSessionPhotoPicker(handle);
+        if (rawPhoto && rawPhoto.length > 0) {
+          const req = JSON.parse(rawPhoto) as PhotoPickerPollPayload;
+          if (req.id > 0) {
+            this.photoPickerBusy = true;
+            const dataRoot = (req.dataRoot && req.dataRoot.length > 0) ? req.dataRoot : this.guestDataRoot;
+            let limit = 1;
+            if (typeof req.maxCount === 'number' && req.maxCount > 0) {
+              limit = req.maxCount;
+            } else if (typeof req.selectionLimit === 'number') {
+              limit = req.selectionLimit === 0 ? 9 : Math.max(1, req.selectionLimit);
+            } else if (req.multiple === true) {
+              limit = 9;
+            }
+            const mediaType = req.mediaType ?? (req.kind === 'phpicker' ? 'all' : 'image');
+            presentHarmonyPhotoPicker(limit, mediaType, dataRoot, req.id)
+              .then((paths: Array<string>) => {
+                try {
+                  rt.postGuestSessionPhotoPickerResult?.(handle, req.id, paths.length === 0, JSON.stringify(paths));
+                } catch (_) {}
+              })
+              .catch(() => {
+                try {
+                  rt.postGuestSessionPhotoPickerResult?.(handle, req.id, true, '[]');
+                } catch (_) {}
+              })
+              .finally(() => {
+                this.photoPickerBusy = false;
+              });
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionPhotoPicker error: %{public}s', String(err));
+      }
+    }
+
+    // 6. HarmonyOS Runtime Permission Bridge (camera, microphone, photos, location, bluetooth)
+    if (!this.permBusy && rt.pollGuestSessionPermission && rt.postGuestSessionPermissionResult) {
+      try {
+        const rawPerm = rt.pollGuestSessionPermission(handle);
+        if (rawPerm && rawPerm.length > 0) {
+          const req = JSON.parse(rawPerm) as PermissionPollPayload;
+          const permKey = (req.permission ?? '').trim();
+          if (req.id > 0 && permKey.length > 0) {
+            this.permBusy = true;
+            requestHarmonyPermission(hostCtx, permKey).then((granted: boolean) => {
+              try {
+                rt.postGuestSessionPermissionResult?.(handle, req.id, granted, granted ? 1 : 0);
+              } catch (_) {}
+            }).catch(() => {
+              try {
+                rt.postGuestSessionPermissionResult?.(handle, req.id, false, 0);
+              } catch (_) {}
+            }).finally(() => {
+              this.permBusy = false;
+            });
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'pollGuestSessionPermission error: %{public}s', String(err));
+      }
+    }
+
+    // 7. Bidirectional HarmonyOS System Pasteboard <-> UIPasteboard sync
+    this.syncGuestPasteboardToHost();
+    const now = Date.now();
+    if (this.guestActive && now - this.lastHostPasteboardCheckMs >= 1000) {
+      this.lastHostPasteboardCheckMs = now;
+      this.syncHostPasteboardToGuest();
+    }
+  }
+
+  private openWebSheet(reqId: number, url: string, callbackScheme: string, isAuth: boolean): void {
+    this.webSheetReqId = reqId;
+    this.webSheetCallbackScheme = callbackScheme;
+    this.webSheetIsAuth = isAuth;
+    this.webSheetUrl = url;
+    this.webSheetDisplayUrl = url;
+    this.webSheetTitle = isAuth ? '安全登录' : '';
+    this.webSheetProgress = 10;
+    this.webSheetCanGoBack = false;
+    this.webSheetCanGoForward = false;
+    this.webSheetAttached = false;
+    this.webSheetController = new webview.WebviewController();
+    this.webSheetVisible = true;
+    hilog.info(0x484d, 'AppRunner', 'Opened In-App WebSheet id=%{public}d auth=%{public}d scheme=%{public}s url=%{public}s',
+      reqId, isAuth ? 1 : 0, callbackScheme, url);
+  }
+
+  private dismissWebSheet(cancelled: boolean, callbackUrl: string): void {
+    const reqId = this.webSheetReqId;
+    this.webSheetVisible = false;
+    this.webSheetReqId = 0;
+    this.webSheetUrl = '';
+    this.webSheetDisplayUrl = '';
+    this.webSheetTitle = '';
+    this.webSheetCallbackScheme = '';
+    this.webSheetIsAuth = false;
+    this.webSheetProgress = 0;
+    this.webSheetAttached = false;
+    if (reqId > 0 && this.managedHandle > 0) {
+      try {
+        this.getBridgeRuntime()?.postGuestSessionWebSheetResult?.(this.managedHandle, reqId, cancelled, callbackUrl);
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'postGuestSessionWebSheetResult failed: %{public}s', String(err));
+      }
+    }
+  }
+
+  private refreshWebSheetNavState(): void {
+    if (!this.webSheetAttached) return;
+    try {
+      this.webSheetCanGoBack = this.webSheetController.accessBackward();
+      this.webSheetCanGoForward = this.webSheetController.accessForward();
+    } catch (_) {}
+  }
+
+  private formatWebSheetHost(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    if (trimmed.length === 0) return '';
+    const schemeEnd = trimmed.indexOf('://');
+    if (schemeEnd < 0) return trimmed;
+    const rest = trimmed.substring(schemeEnd + 3);
+    const slashIdx = rest.indexOf('/');
+    const host = slashIdx >= 0 ? rest.substring(0, slashIdx) : rest;
+    return host.length > 0 ? host : trimmed;
+  }
+
+  private handleWebSheetUrlIntercept(url: string): boolean {
+    const trimmed = url.trim();
+    if (trimmed.length === 0) return false;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) return false;
+    const scheme = trimmed.substring(0, colonIdx).toLowerCase();
+    if (scheme === 'http' || scheme === 'https' || scheme === 'about' ||
+        scheme === 'blob' || scheme === 'data' || scheme === 'javascript' ||
+        scheme === 'ws' || scheme === 'wss') {
+      return false;
+    }
+    hilog.info(0x484d, 'AppRunner', 'WebSheet intercepted custom scheme=%{public}s expected=%{public}s url=%{public}s',
+      scheme, this.webSheetCallbackScheme, trimmed);
+    if ((this.webSheetCallbackScheme.length > 0 && scheme === this.webSheetCallbackScheme) || this.webSheetIsAuth) {
+      if (this.managedHandle > 0) {
+        try {
+          this.ensureRuntime().postGuestSessionOpenUrl(this.managedHandle, trimmed);
+        } catch (_) {}
+      }
+      this.dismissWebSheet(false, trimmed);
+      return true;
+    }
+    const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    dispatchOutboundUrl(hostCtx, trimmed, '');
+    return true;
   }
 
   private resolveIosRootDir(filesDir: string): string {
@@ -625,7 +1142,10 @@ struct AppRunner {
     }
     if (this.managedTarget) {
       if (this.managedHandle > 0) {
-        if (this.guestActive) this.attachRenderSurface(true);
+        if (this.guestActive) {
+          this.attachRenderSurface(true);
+          this.syncHostPasteboardToGuest();
+        }
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
       }
       hilog.info(0x484d, 'AppRunner', 'Managed guest visibility=%{public}d handle=%{public}d', this.guestActive ? 1 : 0, this.managedHandle);
@@ -658,6 +1178,7 @@ struct AppRunner {
     }
     if (this.launchStarted && nextBundle === this.bundleId) {
       this.appName = nextName;
+      this.captureAndDeliverWantOpenUrl();
       // Explicit CLI diagnostic request; sample this existing guest once.
       if (parameters?.sampleRoot === true && this.managedHandle > 0) {
         hilog.info(0x484d, 'ManagedGuestState', '%{public}s',
@@ -746,6 +1267,7 @@ struct AppRunner {
     if (this.currentWant?.parameters?.bundleId) {
       this.bundleId = String(this.currentWant.parameters.bundleId);
     }
+    this.captureAndDeliverWantOpenUrl();
     if (!this.syncProjectedModeFromWant()) {
       this.loadSplash();
     }
@@ -886,6 +1408,7 @@ struct AppRunner {
         if (!fs.accessSync(installed.dataRoot)) {
           fs.mkdirSync(installed.dataRoot, true);
         }
+        this.guestDataRoot = installed.dataRoot;
         this.rendererStatus = '启动独立运行环境';
         const preLandscape = await this.preOrientFromInfoPlist(installed.appDirectory);
         this.managedHandle = await runtime.startGuestSession(
@@ -912,11 +1435,17 @@ struct AppRunner {
         const firstState = runtime.getGuestSessionState(this.managedHandle);
         hilog.info(0x484d, 'ManagedGuestState', '%{public}s', firstState);
         this.syncGuestStatusBarFromRaw(firstState);
+        if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
         this.managedStateTimer = setInterval(() => {
           const state = runtime.getGuestSessionState(this.managedHandle);
           hilog.info(0x484d, 'ManagedGuestState', '%{public}s', state);
           this.syncGuestStatusBarFromRaw(state);
         }, 500);
+        if (this.imePollTimer >= 0) clearInterval(this.imePollTimer);
+        this.imePollTimer = setInterval(() => {
+          this.syncGuestIme();
+        }, 120);
+        this.startNativeBridgePoller();
         return;
       }
       const moduleContext = await application.createModuleContext(context, 'harmonios');
@@ -1089,6 +1618,7 @@ struct AppRunner {
         if (!fs.accessSync(guestDataRoot)) {
           fs.mkdirSync(guestDataRoot, true);
         }
+        this.guestDataRoot = guestDataRoot;
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed dataRoot=%{public}s', guestDataRoot);
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
           id: this.surfaceId,
@@ -1113,6 +1643,11 @@ struct AppRunner {
           hilog.info(0x484d, 'ManagedGuestState', '%{public}s', state);
           this.syncGuestStatusBarFromRaw(state);
         }, 500);
+        if (this.imePollTimer >= 0) clearInterval(this.imePollTimer);
+        this.imePollTimer = setInterval(() => {
+          this.syncGuestIme();
+        }, 120);
+        this.startNativeBridgePoller();
         return;
       }
       const privateGuest = this.currentWant?.parameters?.privateGuest === true;
@@ -1302,8 +1837,235 @@ struct AppRunner {
     } catch (_) {}
   }
 
+  @Builder
+  private webSheetModal() {
+    Column() {
+      // Top navigation bar: Done/Close | URL & Title | Share & External Browser
+      Row({ space: 8 }) {
+        Button('完成')
+          .height(32)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#0A84FF')
+          .backgroundColor(Color.Transparent)
+          .padding({ left: 8, right: 8 })
+          .onClick(() => this.dismissWebSheet(true, ''))
+
+        Column({ space: 1 }) {
+          if (this.webSheetTitle.length > 0) {
+            Text(this.webSheetTitle)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.guestInterfaceStyle === 2 ? '#FFFFFF' : '#111111')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          Text(this.formatWebSheetHost(this.webSheetDisplayUrl || this.webSheetUrl))
+            .fontSize(11)
+            .fontColor(this.guestInterfaceStyle === 2 ? '#A1A1AA' : '#666666')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Center)
+
+        Button('分享')
+          .height(30)
+          .fontSize(12.5)
+          .fontColor('#0A84FF')
+          .backgroundColor(Color.Transparent)
+          .padding({ left: 6, right: 6 })
+          .onClick(() => {
+            const current = (this.webSheetDisplayUrl || this.webSheetUrl).trim();
+            if (current.length > 0) {
+              const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              presentHarmonyShareSheet(hostCtx, [{ type: 'url', value: current, title: this.webSheetTitle }]).catch(() => {});
+            }
+          })
+
+        Button('浏览器')
+          .height(30)
+          .fontSize(12.5)
+          .fontColor('#0A84FF')
+          .backgroundColor(Color.Transparent)
+          .padding({ left: 6, right: 8 })
+          .onClick(() => {
+            const current = (this.webSheetDisplayUrl || this.webSheetUrl).trim();
+            if (current.length > 0) {
+              const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              dispatchOutboundUrl(hostCtx, current, '');
+            }
+          })
+      }
+      .width('100%')
+      .height(50)
+      .padding({ left: 4, right: 4 })
+      .backgroundColor(this.guestInterfaceStyle === 2 ? '#1C1C1E' : '#F7F7F8')
+      .border({ width: { bottom: 0.5 }, color: this.guestInterfaceStyle === 2 ? '#38383A' : '#D1D1D6' })
+
+      if (this.webSheetProgress > 0 && this.webSheetProgress < 100) {
+        Progress({ value: this.webSheetProgress, total: 100, type: ProgressType.Linear })
+          .width('100%')
+          .height(2)
+          .color('#0A84FF')
+      }
+
+      Web({ src: this.webSheetUrl, controller: this.webSheetController })
+        .width('100%')
+        .layoutWeight(1)
+        .javaScriptAccess(true)
+        .domStorageAccess(true)
+        .fileAccess(true)
+        .mixedMode(MixedMode.All)
+        .cacheMode(CacheMode.Default)
+        .backgroundColor('#FFFFFF')
+        .onControllerAttached(() => {
+          this.webSheetAttached = true;
+          this.refreshWebSheetNavState();
+        })
+        .onProgressChange((ev) => {
+          this.webSheetProgress = ev?.newProgress ?? 0;
+        })
+        .onTitleReceive((ev) => {
+          if (ev?.title && ev.title.length > 0) {
+            this.webSheetTitle = ev.title;
+          }
+        })
+        .onPageBegin((ev) => {
+          if (ev?.url && ev.url.length > 0) {
+            this.webSheetDisplayUrl = ev.url;
+          }
+          this.refreshWebSheetNavState();
+        })
+        .onPageEnd((ev) => {
+          if (ev?.url && ev.url.length > 0) {
+            this.webSheetDisplayUrl = ev.url;
+          }
+          this.webSheetProgress = 100;
+          this.refreshWebSheetNavState();
+        })
+        .onLoadIntercept((ev) => {
+          const reqUrl = ev?.data?.getRequestUrl() ?? '';
+          return this.handleWebSheetUrlIntercept(reqUrl);
+        })
+
+      // Bottom browser toolbar: Back | Forward | Reload
+      Row() {
+        Button('‹')
+          .width(44)
+          .height(36)
+          .fontSize(22)
+          .fontColor(this.webSheetCanGoBack ? '#0A84FF' : '#8E8E93')
+          .backgroundColor(Color.Transparent)
+          .enabled(this.webSheetCanGoBack)
+          .onClick(() => {
+            try {
+              if (this.webSheetAttached && this.webSheetController.accessBackward()) {
+                this.webSheetController.backward();
+                this.refreshWebSheetNavState();
+              }
+            } catch (_) {}
+          })
+        Blank()
+        Button('›')
+          .width(44)
+          .height(36)
+          .fontSize(22)
+          .fontColor(this.webSheetCanGoForward ? '#0A84FF' : '#8E8E93')
+          .backgroundColor(Color.Transparent)
+          .enabled(this.webSheetCanGoForward)
+          .onClick(() => {
+            try {
+              if (this.webSheetAttached && this.webSheetController.accessForward()) {
+                this.webSheetController.forward();
+                this.refreshWebSheetNavState();
+              }
+            } catch (_) {}
+          })
+        Blank()
+        Button('↻')
+          .width(44)
+          .height(36)
+          .fontSize(18)
+          .fontColor('#0A84FF')
+          .backgroundColor(Color.Transparent)
+          .onClick(() => {
+            try {
+              if (this.webSheetAttached) {
+                this.webSheetController.refresh();
+              }
+            } catch (_) {}
+          })
+      }
+      .width('100%')
+      .height(44)
+      .padding({ left: 16, right: 16 })
+      .backgroundColor(this.guestInterfaceStyle === 2 ? '#1C1C1E' : '#F7F7F8')
+      .border({ width: { top: 0.5 }, color: this.guestInterfaceStyle === 2 ? '#38383A' : '#D1D1D6' })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.guestInterfaceStyle === 2 ? '#1C1C1E' : '#FFFFFF')
+    .borderRadius(20)
+    .clip(true)
+    .zIndex(50)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
+      TextInput({ text: this.imeText, controller: this.imeController })
+        .id('guestImeInput')
+        .width(1)
+        .height(1)
+        .opacity(0)
+        .focusable(true)
+        .hitTestBehavior(HitTestMode.None)
+        .enterKeyType(EnterKeyType.Search)
+        .onChange((val: string) => {
+          if (!this.imeAttached || this.managedHandle <= 0) return;
+          if (this.imeSuppressChange) {
+            this.imeSuppressChange = false;
+            if (val === this.imeSentinel) return;
+          }
+          const sentinelPresent = this.hasImeSentinel(val);
+          const cleanVal = this.stripImeSentinels(val);
+          const prev = this.imePrevText;
+          if (!sentinelPresent && prev.length === 0 && cleanVal.length === 0) {
+            this.ensureRuntime().dispatchGuestSessionText?.(this.managedHandle, 1, '', 1);
+            this.armImeSentinel();
+            return;
+          }
+          if (cleanVal !== prev) {
+            let common = 0;
+            const minLen = Math.min(prev.length, cleanVal.length);
+            while (common < minLen && prev.charAt(common) === cleanVal.charAt(common)) {
+              common++;
+            }
+            const delCount = prev.length - common;
+            const insText = cleanVal.slice(common);
+            if (delCount > 0) {
+              this.ensureRuntime().dispatchGuestSessionText?.(this.managedHandle, 1, '', delCount);
+            }
+            if (insText.length > 0) {
+              this.ensureRuntime().dispatchGuestSessionText?.(this.managedHandle, 0, insText, 1);
+            }
+            this.imePrevText = cleanVal;
+          }
+          if (!sentinelPresent && cleanVal.length === 0) {
+            this.armImeSentinel();
+          }
+        })
+        .onSubmit(() => {
+          if (this.imeAttached && this.managedHandle > 0) {
+            this.ensureRuntime().dispatchGuestSessionText?.(this.managedHandle, 3, '', 1);
+          }
+        })
+        .onBlur(() => {
+          this.imeFocusGen += 1;
+          this.imeAttached = false;
+          this.imePrevText = '';
+          this.imeSuppressChange = false;
+        })
       Stack({ alignContent: Alignment.Center }) {
         XComponent({
         type: XComponentType.SURFACE,
@@ -1471,6 +2233,9 @@ struct AppRunner {
         .width('100%')
         .height('100%')
         .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
+      }
+      if (this.webSheetVisible) {
+        this.webSheetModal()
       }
       }
       .width('100%')

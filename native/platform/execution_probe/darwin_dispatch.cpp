@@ -17,6 +17,8 @@
 #include <sched.h>
 #include <sys/time.h>
 
+extern "C" int hm_darwin_madvise_host(uint64_t address, uint64_t length, uint32_t advice);
+
 namespace hm::probe {
 namespace {
 struct GuestTsdCache {
@@ -316,24 +318,6 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     trapCount.fetch_add(1, std::memory_order_relaxed);
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
     (void)fastTraps;
-    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
-        !hm_vpm_simulator_active() &&
-        CurrentSession().appCodeExecuted.load(std::memory_order_relaxed)) {
-        static std::atomic<uint64_t> spinSampleCount {0};
-        const auto n = spinSampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n == 2000 || n == 20000 || (n % 100000) == 0) {
-            const auto pcAddr = hm_pac_strip_instruction(pc) & 0x0000ffffffffffffULL;
-            const auto lrAddr = hm_pac_strip_instruction(state.regs[30]) & 0x0000ffffffffffffULL;
-            const auto pcOff = pcAddr >= guestBegin ? (pcAddr - guestBegin) : pcAddr;
-            const auto lrOff = lrAddr >= guestBegin ? (lrAddr - guestBegin) : lrAddr;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
-                "[TUNE] standalone_spin n=%{public}llu worker=%{public}d x16=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
-                (unsigned long long)n, guestWorker ? 1 : 0, (long long)(int64_t)state.regs[16],
-                (unsigned long long)pcOff, (unsigned long long)lrOff,
-                (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
-                (unsigned long long)state.regs[3], (unsigned long long)state.regs[4]);
-        }
-    }
 #if defined(HM_HAS_AOT_TARGET)
     if (activeProcess && guestTsdCache.valid &&
             guestTsdCache.process == activeProcess) {
@@ -668,7 +652,26 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             }
         }
         if (fastNum == 75 && state.regs[2] <= 10) {
-            // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT): advisory no-op.
+            // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT):
+            // Forward reclaim advices (MADV_DONTNEED=4, MADV_FREE=5,
+            // MADV_FREE_REUSABLE=7, MADV_PAGEOUT=10) on validated writable,
+            // non-cache anonymous guest memory to the Rust host reclaim helper
+            // so libmalloc/GC/ImageIO frees release physical RAM back to OHOS.
+            const uint64_t madvAddr = state.regs[0];
+            const uint64_t madvLen = state.regs[1];
+            const uint32_t madvAdvice = static_cast<uint32_t>(state.regs[2]);
+            if (madvLen >= 65536ULL &&
+                (madvAdvice == 4U || madvAdvice == 5U || madvAdvice == 7U || madvAdvice == 10U) &&
+                madvAddr != 0 && madvAddr <= UINT64_MAX - madvLen) {
+                const uint64_t madvEnd = madvAddr + madvLen;
+                const bool overlapsCache = gBegin && gEnd && madvAddr < gEnd && madvEnd > gBegin;
+                const bool overlapsBoot = bootstrapBegin && bootstrapEnd &&
+                    madvAddr < bootstrapEnd && madvEnd > bootstrapBegin;
+                if (!overlapsCache && !overlapsBoot && !InAppCode(madvAddr) &&
+                    hm_guest_range_writable(fastGuest, madvAddr, madvLen)) {
+                    (void)hm_darwin_madvise_host(madvAddr, madvLen, madvAdvice);
+                }
+            }
             recordSyscallPerf(fastNum, true, 0, 0, 0);
             state.regs[0] = 0;
             state.pstate &= ~(1ULL << 29);
@@ -738,7 +741,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 194 || fastNum == 195 || fastNum == 199 || fastNum == 202 ||
             fastNum == 220 || fastNum == 228 ||
             (fastNum >= 266 && fastNum <= 274) || fastNum == 286 ||
-            (fastNum >= 301 && fastNum <= 308) || fastNum == 312 ||
+            (fastNum >= 297 && fastNum <= 309) || fastNum == 312 ||
             fastNum == 327 || fastNum == 329 || fastNum == 334 || fastNum == 336 ||
             fastNum == 338 || fastNum == 339 || fastNum == 340 || fastNum == 344 ||
             fastNum == 345 || fastNum == 346 || fastNum == 372 ||
@@ -749,7 +752,7 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             fastNum == 470 || fastNum == 472 || fastNum == 476 ||
             fastNum == 484 || fastNum == 485 || fastNum == 486 || fastNum == 502 ||
             fastNum == 515 || fastNum == 516 || fastNum == 544 ||
-            fastNum == -36 || fastNum == -35 || fastNum == -34 || fastNum == -33 ||
+            (fastNum >= -39 && fastNum <= -33) ||
             fastNum == -18 ||
             (fastNum == -47 && (guestWorker || (isHeadless &&
                 (!CurrentSession().simNeedsMetalDevice.load(std::memory_order_acquire) ||

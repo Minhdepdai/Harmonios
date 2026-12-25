@@ -1,5 +1,9 @@
-import { bundleManager, common, OpenLinkOptions, Want } from '@kit.AbilityKit';
-import { batteryInfo } from '@kit.BasicServicesKit';
+import { abilityAccessCtrl, bundleManager, common, OpenLinkOptions, Permissions, Want } from '@kit.AbilityKit';
+import { batteryInfo, pasteboard } from '@kit.BasicServicesKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { systemShare } from '@kit.ShareKit';
+import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 // Native N-API exports are loaded through the small per-HAP load probe after
@@ -242,4 +246,324 @@ export function getDeviceBatteryStatus(): string {
     }
   } catch (_) {}
   return '';
+}
+
+export interface ShareBridgeItem {
+  type: string;
+  value: string;
+  mime?: string;
+  title?: string;
+}
+
+const BRIDGE_TAG = 'HarmoniosNativeBridge';
+
+function sanitizePickedFileName(uri: string, fallback: string): string {
+  let raw = uri;
+  const qIdx = raw.indexOf('?');
+  if (qIdx >= 0) raw = raw.substring(0, qIdx);
+  const slashIdx = raw.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx + 1 < raw.length) {
+    raw = raw.substring(slashIdx + 1);
+  }
+  try {
+    raw = decodeURIComponent(raw);
+  } catch (_) {}
+  raw = raw.replace(/[\\/:*?"<>|\r\n\t]/g, '_').trim();
+  if (raw.length === 0 || raw === '.' || raw === '..') {
+    return fallback;
+  }
+  return raw;
+}
+
+function ensureHostDirectory(dirPath: string): void {
+  if (!dirPath) return;
+  try {
+    if (!fs.accessSync(dirPath)) {
+      fs.mkdirSync(dirPath, true);
+    }
+  } catch (_) {
+    try {
+      fs.mkdirSync(dirPath, true);
+    } catch (err) {
+      hilog.warn(DOMAIN, BRIDGE_TAG, 'mkdirSync failed for %{public}s: %{public}s', dirPath, String(err));
+    }
+  }
+}
+
+export function copyHarmonyUrisToGuestDir(
+  uris: Array<string>,
+  hostDataRoot: string,
+  subDir: string,
+  reqId: number
+): Array<string> {
+  const guestPaths: Array<string> = [];
+  if (!uris || uris.length === 0 || !hostDataRoot) {
+    return guestPaths;
+  }
+  const tmpDir = `${hostDataRoot}/tmp`;
+  const targetDir = `${tmpDir}/${subDir}`;
+  ensureHostDirectory(tmpDir);
+  ensureHostDirectory(targetDir);
+
+  const chunkBuf = new ArrayBuffer(262144);
+  for (let i = 0; i < uris.length; i++) {
+    const uri = uris[i];
+    if (!uri || uri.length === 0) continue;
+    const safeName = sanitizePickedFileName(uri, `picked_${reqId}_${i}`);
+    const outFileName = `${reqId}_${i}_${safeName}`;
+    const hostDest = `${targetDir}/${outFileName}`;
+    const guestDest = `/HarmoniosData/tmp/${subDir}/${outFileName}`;
+    let srcFile: fs.File | undefined = undefined;
+    let dstFile: fs.File | undefined = undefined;
+    try {
+      srcFile = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      dstFile = fs.openSync(hostDest, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      while (true) {
+        const bytesRead = fs.readSync(srcFile.fd, chunkBuf);
+        if (bytesRead <= 0) break;
+        if (bytesRead === chunkBuf.byteLength) {
+          fs.writeSync(dstFile.fd, chunkBuf);
+        } else {
+          fs.writeSync(dstFile.fd, chunkBuf.slice(0, bytesRead));
+        }
+      }
+      guestPaths.push(guestDest);
+      hilog.info(DOMAIN, BRIDGE_TAG, 'Copied picked URI -> %{public}s', guestDest);
+    } catch (err) {
+      hilog.warn(DOMAIN, BRIDGE_TAG, 'Failed copying picked URI %{public}s: %{public}s', uri, String(err));
+    } finally {
+      if (dstFile) {
+        try { fs.closeSync(dstFile); } catch (_) {}
+      }
+      if (srcFile) {
+        try { fs.closeSync(srcFile); } catch (_) {}
+      }
+    }
+  }
+  return guestPaths;
+}
+
+export async function presentHarmonyDocumentPicker(
+  uiContext: common.UIAbilityContext | undefined,
+  allowMultiple: boolean,
+  hostDataRoot: string,
+  reqId: number
+): Promise<Array<string>> {
+  if (!uiContext) return [];
+  try {
+    const docPicker = new picker.DocumentViewPicker(uiContext);
+    const options = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = allowMultiple ? 20 : 1;
+    const uris = await docPicker.select(options);
+    if (!uris || uris.length === 0) return [];
+    return copyHarmonyUrisToGuestDir(uris, hostDataRoot, 'hm_picked', reqId);
+  } catch (err) {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'DocumentViewPicker failed: %{public}s', String(err));
+    return [];
+  }
+}
+
+export async function presentHarmonyPhotoPicker(
+  maxCount: number,
+  mediaType: string,
+  hostDataRoot: string,
+  reqId: number
+): Promise<Array<string>> {
+  try {
+    const photoPicker = new photoAccessHelper.PhotoViewPicker();
+    const options = new photoAccessHelper.PhotoSelectOptions();
+    if (mediaType === 'video') {
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE;
+    } else if (mediaType === 'all') {
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+    } else {
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+    }
+    options.maxSelectNumber = maxCount > 0 ? Math.min(maxCount, 20) : 9;
+    const result = await photoPicker.select(options);
+    const uris = result?.photoUris ?? [];
+    if (uris.length === 0) return [];
+    return copyHarmonyUrisToGuestDir(uris, hostDataRoot, 'hm_photos', reqId);
+  } catch (err) {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'PhotoViewPicker failed: %{public}s', String(err));
+    return [];
+  }
+}
+
+function resolveUtdForFile(filePath: string, mime?: string): string {
+  if (mime && mime.length > 0) {
+    try {
+      const byMime = utd.getUniformDataTypeByMIMEType(mime);
+      if (byMime && byMime.length > 0) return byMime;
+    } catch (_) {}
+  }
+  const dotIdx = filePath.lastIndexOf('.');
+  if (dotIdx >= 0 && dotIdx + 1 < filePath.length) {
+    const ext = filePath.substring(dotIdx).toLowerCase();
+    try {
+      const byExt = utd.getUniformDataTypeByFilenameExtension(ext);
+      if (byExt && byExt.length > 0) return byExt;
+    } catch (_) {}
+  }
+  return 'general.file';
+}
+
+export async function presentHarmonyShareSheet(
+  uiContext: common.UIAbilityContext | undefined,
+  items: Array<ShareBridgeItem>
+): Promise<boolean> {
+  if (!uiContext || !items || items.length === 0) return false;
+  const records: Array<systemShare.SharedRecord> = [];
+  for (const item of items) {
+    if (!item || !item.value) continue;
+    if (item.type === 'file') {
+      try {
+        if (!fs.accessSync(item.value)) continue;
+        const uri = fileUri.getUriFromPath(item.value);
+        const recUtd = resolveUtdForFile(item.value, item.mime);
+        records.push({
+          utd: recUtd,
+          uri: uri,
+          title: item.title && item.title.length > 0 ? item.title : sanitizePickedFileName(item.value, 'shared_file'),
+          label: 'FILE'
+        });
+      } catch (err) {
+        hilog.warn(DOMAIN, BRIDGE_TAG, 'Share file prepare failed %{public}s: %{public}s', item.value, String(err));
+      }
+    } else if (item.type === 'url') {
+      records.push({
+        utd: utd.UniformDataType.HYPERLINK,
+        content: item.value,
+        title: item.title && item.title.length > 0 ? item.title : item.value
+      });
+    } else {
+      records.push({
+        utd: utd.UniformDataType.PLAIN_TEXT,
+        content: item.value,
+        title: item.title ?? ''
+      });
+    }
+  }
+  if (records.length === 0) return false;
+  try {
+    const shareData = new systemShare.SharedData(records[0]);
+    for (let i = 1; i < records.length; i++) {
+      shareData.addRecord(records[i]);
+    }
+    const controller = new systemShare.ShareController(shareData);
+    await controller.show(uiContext, {
+      selectionMode: records.length > 1 ? systemShare.SelectionMode.BATCH : systemShare.SelectionMode.SINGLE,
+      previewMode: systemShare.SharePreviewMode.DETAIL
+    });
+    return true;
+  } catch (err) {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'systemShare.ShareController.show failed: %{public}s', String(err));
+    // Fallback for single file export via DocumentViewPicker.save
+    const fileItem = items.find((it: ShareBridgeItem) => it.type === 'file' && it.value.length > 0);
+    if (fileItem) {
+      try {
+        const savePicker = new picker.DocumentViewPicker(uiContext);
+        const saveOpts = new picker.DocumentSaveOptions();
+        saveOpts.newFileNames = [fileItem.title || sanitizePickedFileName(fileItem.value, 'shared_file')];
+        const savedUris = await savePicker.save(saveOpts);
+        if (savedUris && savedUris.length > 0) {
+          const srcFile = fs.openSync(fileItem.value, fs.OpenMode.READ_ONLY);
+          const dstFile = fs.openSync(savedUris[0], fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+          try {
+            const chunk = new ArrayBuffer(262144);
+            while (true) {
+              const n = fs.readSync(srcFile.fd, chunk);
+              if (n <= 0) break;
+              fs.writeSync(dstFile.fd, n === chunk.byteLength ? chunk : chunk.slice(0, n));
+            }
+          } finally {
+            fs.closeSync(dstFile);
+            fs.closeSync(srcFile);
+          }
+          return true;
+        }
+      } catch (saveErr) {
+        hilog.warn(DOMAIN, BRIDGE_TAG, 'DocumentViewPicker.save fallback failed: %{public}s', String(saveErr));
+      }
+    }
+    return false;
+  }
+}
+
+function hasRequestedBundlePermission(permName: string): boolean {
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_REQUESTED_PERMISSION
+    );
+    const reqs = info.reqPermissionDetails ?? [];
+    for (const p of reqs) {
+      if (p.name === permName) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+export async function requestHarmonyPermission(
+  uiContext: common.UIAbilityContext | undefined,
+  permissionKeyRaw: string
+): Promise<boolean> {
+  const key = permissionKeyRaw.trim().toLowerCase();
+  if (!uiContext || key.length === 0) return false;
+  let perms: Array<Permissions> = [];
+  if (key === 'camera') {
+    perms = ['ohos.permission.CAMERA'];
+  } else if (key === 'microphone' || key === 'mic' || key === 'audio') {
+    perms = ['ohos.permission.MICROPHONE'];
+  } else if (key === 'location') {
+    perms = ['ohos.permission.APPROXIMATELY_LOCATION', 'ohos.permission.LOCATION'];
+  } else if (key === 'bluetooth') {
+    perms = ['ohos.permission.ACCESS_BLUETOOTH'];
+  } else if (key === 'photos' || key === 'photo' || key === 'medialibrary') {
+    if (hasRequestedBundlePermission('ohos.permission.READ_IMAGEVIDEO')) {
+      perms = ['ohos.permission.READ_IMAGEVIDEO'];
+    } else {
+      // HarmonyOS PhotoViewPicker provides user-consented gallery access without broad READ_IMAGEVIDEO ACL.
+      hilog.info(DOMAIN, BRIDGE_TAG, 'Photos permission backed by system PhotoViewPicker -> granted');
+      return true;
+    }
+  } else {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'Unknown iOS permission key: %{public}s', key);
+    return false;
+  }
+
+  try {
+    const atManager = abilityAccessCtrl.createAtManager();
+    const res = await atManager.requestPermissionsFromUser(uiContext, perms);
+    const results = res.authResults ?? [];
+    const granted = results.some((code: number) => code === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED);
+    hilog.info(DOMAIN, BRIDGE_TAG, 'HarmonyOS permission %{public}s -> granted=%{public}s results=%{public}s',
+      key, String(granted), JSON.stringify(results));
+    return granted;
+  } catch (err) {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'requestPermissionsFromUser(%{public}s) failed: %{public}s', key, String(err));
+    return false;
+  }
+}
+
+export function writeSystemPasteboardText(text: string): boolean {
+  try {
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setDataSync(data);
+    return true;
+  } catch (err) {
+    hilog.warn(DOMAIN, BRIDGE_TAG, 'writeSystemPasteboardText failed: %{public}s', String(err));
+    return false;
+  }
+}
+
+export function readSystemPasteboardText(): string {
+  try {
+    const pb = pasteboard.getSystemPasteboard();
+    if (!pb.hasDataSync()) return '';
+    const data = pb.getDataSync();
+    return data.getPrimaryText() ?? '';
+  } catch (_) {
+    // Expected when ohos.permission.READ_PASTEBOARD is not granted by system policy.
+    return '';
+  }
 }

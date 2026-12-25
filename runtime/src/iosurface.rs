@@ -331,10 +331,7 @@ pub unsafe extern "C" fn hm_set_shared_fd_dir(dir: *const c_char) {
 
 #[cfg(unix)]
 pub fn create_shared_fd(size: u64) -> Option<i32> {
-    use std::ffi::CString;
     extern "C" {
-        fn open(path: *const c_char, oflag: i32, ...) -> i32;
-        fn unlink(path: *const c_char) -> i32;
         fn ftruncate(fd: i32, length: i64) -> i32;
         fn close(fd: i32) -> i32;
     }
@@ -522,13 +519,17 @@ fn invoke_gpu_release_callback(surface_id: u32, backing: GpuBacking) {
 /// Convert an Apple `IOSurface` FourCC pixel format to the matching `VkFormat` raw integer.
 pub fn iosurface_pixel_format_to_vk(pixel_format: u32) -> u32 {
     match pixel_format {
-        0x4247_5241 | 0 => 44, // 'BGRA' -> VK_FORMAT_B8G8R8A8_UNORM
-        0x5247_4241 => 37,     // 'RGBA' -> VK_FORMAT_R8G8B8A8_UNORM
-        0x5247_6841 => 97,     // 'RGhA' -> VK_FORMAT_R16G16B16A16_SFLOAT
-        0x5247_6641 => 109,    // 'RGfA' -> VK_FORMAT_R32G32B32A32_SFLOAT
+        0x4247_5241 | 0 => 44,          // 'BGRA' -> VK_FORMAT_B8G8R8A8_UNORM
+        0x5247_4241 => 37,              // 'RGBA' -> VK_FORMAT_R8G8B8A8_UNORM
+        0x7733_3072 | 0x6c31_3072 | 0x5231_306b => 64, // 'w30r' / 'l10r' / 'R10k' -> VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        0x5247_6841 => 97,              // 'RGhA' -> VK_FORMAT_R16G16B16A16_SFLOAT
+        0x5247_6641 => 109,             // 'RGfA' -> VK_FORMAT_R32G32B32A32_SFLOAT
         0x4c30_3038 | 0x4130_3038 => 9, // 'L008' / 'A008' -> VK_FORMAT_R8_UNORM
-        0x4c30_3068 => 76,     // 'L00h' -> VK_FORMAT_R16_SFLOAT
-        _ => 44,               // Default BGRA8Unorm
+        0x3243_3038 => 16,              // '2C08' -> VK_FORMAT_R8G8_UNORM
+        0x4c30_3136 => 70,              // 'L016' -> VK_FORMAT_R16_UNORM
+        0x4c30_3068 => 76,              // 'L00h' -> VK_FORMAT_R16_SFLOAT
+        0x3243_3068 | 0x3243_3066 => 83, // '2C0h' / '2C0f' -> VK_FORMAT_R16G16_SFLOAT
+        _ => 44,                        // Default BGRA8Unorm
     }
 }
 
@@ -1443,6 +1444,23 @@ impl IoSurfaceTable {
         }
         let seed_atom = unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
         seed_atom.load(Ordering::Acquire)
+    }
+
+    /// Single-lock fast check for `maybe_sync_cpu_iosurface_to_texture`:
+    /// returns `Some(seed)` ONLY when the surface has never been written by GPU
+    /// (`last_write_generation == 0`) AND has CPU-written pixels (`seed > 1`).
+    pub fn check_cpu_sync_seed(&self, id: u32) -> Option<u32> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let surf = st.surfaces.get(&id)?;
+        if surf.gpu.is_some_and(|g| g.last_write_generation > 0) {
+            return None;
+        }
+        if surf.host_ptr == 0 || surf.total_len < ST_SEED + std::mem::size_of::<u32>() {
+            return None;
+        }
+        let seed_atom = unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) };
+        let seed = seed_atom.load(Ordering::Acquire);
+        (seed > 1).then_some(seed)
     }
 
     /// Batch-snapshot GPU backing and properties for up to 4 layer IDs in one lock acquisition.

@@ -11,9 +11,9 @@ const MAX_BATCH_RECURSION_DEPTH: u32 = 8;
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
 use crate::xpc::{
-    Value, XpcDecoder, XpcEncoder, XPC_MAGIC, XPC_TYPE_ARRAY, XPC_TYPE_BOOL, XPC_TYPE_DATA,
-    XPC_TYPE_DATE, XPC_TYPE_DICTIONARY, XPC_TYPE_DOUBLE, XPC_TYPE_INT64, XPC_TYPE_NULL,
-    XPC_TYPE_STRING, XPC_TYPE_UINT64, XPC_VERSION,
+    Value, XpcDecoder, XPC_MAGIC, XPC_TYPE_ARRAY, XPC_TYPE_BOOL, XPC_TYPE_DATA, XPC_TYPE_DATE,
+    XPC_TYPE_DICTIONARY, XPC_TYPE_DOUBLE, XPC_TYPE_INT64, XPC_TYPE_NULL, XPC_TYPE_STRING,
+    XPC_TYPE_UINT64, XPC_VERSION,
 };
 
 /// Native in-process replacement for iOS `cfprefsd`
@@ -71,21 +71,34 @@ impl NativeCfprefsdEngine {
         Some(trimmed.to_string())
     }
 
-    fn resolve_plist_path(
+    fn resolve_plist_target(
         &self,
         domain: &str,
         user: Option<&str>,
         container: Option<&str>,
-    ) -> Option<PathBuf> {
-        let root = self.ios_root()?;
+    ) -> Option<(PathBuf, bool)> {
         let clean_domain = Self::sanitize_domain(domain)?;
         let filename = format!("{clean_domain}.plist");
+        let Some(root) = self.ios_root() else {
+            let scope = container
+                .map(|s| s.trim().trim_end_matches('\0'))
+                .filter(|s| !s.is_empty() && !s.contains(".."))
+                .unwrap_or_else(|| {
+                    user.map(|s| s.trim_end_matches('\0'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mobile")
+                });
+            return Some((PathBuf::from(format!("__mem__/{scope}/{filename}")), false));
+        };
 
         // Explicit container path (sandboxed app or group container).
         if let Some(c) = container.map(|s| s.trim().trim_end_matches('\0')) {
             if !c.is_empty() && !c.contains("..") {
                 let rel = c.trim_start_matches('/');
-                return Some(root.join(rel).join("Library/Preferences").join(&filename));
+                return Some((
+                    root.join(rel).join("Library/Preferences").join(&filename),
+                    true,
+                ));
             }
         }
 
@@ -96,7 +109,7 @@ impl NativeCfprefsdEngine {
         if is_system_user {
             let sys_path = root.join("Library/Preferences").join(&filename);
             if sys_path.is_file() {
-                return Some(sys_path);
+                return Some((sys_path, true));
             }
             // Fall back to mobile preferences when system plist doesn't exist
             // (matches iOS simulator single-user layout for .GlobalPreferences).
@@ -104,22 +117,22 @@ impl NativeCfprefsdEngine {
                 .join("private/var/mobile/Library/Preferences")
                 .join(&filename);
             if mobile_path.is_file() {
-                return Some(mobile_path);
+                return Some((mobile_path, true));
             }
-            return Some(sys_path);
+            return Some((sys_path, true));
         }
 
         let mobile_path = root
             .join("private/var/mobile/Library/Preferences")
             .join(&filename);
         if mobile_path.is_file() {
-            return Some(mobile_path);
+            return Some((mobile_path, true));
         }
         let sys_path = root.join("Library/Preferences").join(&filename);
         if sys_path.is_file() {
-            return Some(sys_path);
+            return Some((sys_path, true));
         }
-        Some(mobile_path)
+        Some((mobile_path, true))
     }
 
     fn read_dict_from_disk(path: &Path) -> plist::Dictionary {
@@ -133,7 +146,7 @@ impl NativeCfprefsdEngine {
         }
     }
 
-    fn get_or_load_dict(&self, path: &Path) -> Arc<plist::Dictionary> {
+    fn get_or_load_dict(&self, path: &Path, persist: bool) -> Arc<plist::Dictionary> {
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(path) {
@@ -141,7 +154,11 @@ impl NativeCfprefsdEngine {
             }
         }
         // Perform synchronous disk read outside the global cache lock.
-        let loaded = Arc::new(Self::read_dict_from_disk(path));
+        let loaded = if persist {
+            Arc::new(Self::read_dict_from_disk(path))
+        } else {
+            Arc::new(plist::Dictionary::new())
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(cache.entry(path.to_path_buf()).or_insert(loaded))
     }
@@ -392,13 +409,18 @@ impl NativeCfprefsdEngine {
         mutations
     }
 
-    fn apply_mutations(&self, req: Value<'_>, path: &Path) -> Option<Arc<plist::Dictionary>> {
+    fn apply_mutations(
+        &self,
+        req: Value<'_>,
+        path: &Path,
+        persist: bool,
+    ) -> Option<Arc<plist::Dictionary>> {
         let mutations = Self::parse_mutations(req);
         if mutations.is_empty() {
             return None;
         }
         // Load base dictionary outside the global lock on cache miss.
-        let base = self.get_or_load_dict(path);
+        let base = self.get_or_load_dict(path, persist);
         let snapshot = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let entry = cache
@@ -417,8 +439,10 @@ impl NativeCfprefsdEngine {
             }
             Arc::clone(entry)
         };
-        // Persist serialized plist to disk outside the global lock.
-        Self::persist_dict(path, &snapshot);
+        if persist {
+            // Persist serialized plist to disk outside the global lock.
+            Self::persist_dict(path, &snapshot);
+        }
         Some(snapshot)
     }
 
@@ -447,12 +471,12 @@ impl NativeCfprefsdEngine {
 
         match op {
             1 | 7 => {
-                if let Some(path) =
-                    domain.and_then(|d| self.resolve_plist_path(d, user, container))
+                if let Some((path, persist)) =
+                    domain.and_then(|d| self.resolve_plist_target(d, user, container))
                 {
                     let dict = self
-                        .apply_mutations(req, &path)
-                        .unwrap_or_else(|| self.get_or_load_dict(&path));
+                        .apply_mutations(req, &path, persist)
+                        .unwrap_or_else(|| self.get_or_load_dict(&path, persist));
                     Self::encode_read_reply_dict(out, &dict);
                 } else {
                     let empty = plist::Dictionary::new();
@@ -460,14 +484,15 @@ impl NativeCfprefsdEngine {
                 }
             }
             2 => {
-                if let Some(path) = domain.and_then(|d| self.resolve_plist_path(d, user, container))
+                if let Some((path, persist)) =
+                    domain.and_then(|d| self.resolve_plist_target(d, user, container))
                 {
-                    let _ = self.apply_mutations(req, &path);
+                    let _ = self.apply_mutations(req, &path, persist);
                 }
                 Self::encode_empty_xpc_dict(out);
             }
             4 => {
-                // List domains in mobile Preferences directory.
+                // List domains in mobile Preferences directory plus any in-memory cached domains.
                 let mut domains: Vec<String> = Vec::new();
                 if let Some(root) = self.ios_root() {
                     let prefs_dir = root.join("private/var/mobile/Library/Preferences");
@@ -476,6 +501,20 @@ impl NativeCfprefsdEngine {
                             let name = entry.file_name();
                             let s = name.to_string_lossy();
                             if let Some(stem) = s.strip_suffix(".plist") {
+                                domains.push(stem.to_string());
+                            }
+                        }
+                    }
+                }
+                {
+                    let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    for path in cache.keys() {
+                        if let Some(stem) = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|s| s.strip_suffix(".plist"))
+                        {
+                            if !domains.iter().any(|d| d == stem) {
                                 domains.push(stem.to_string());
                             }
                         }
@@ -580,9 +619,32 @@ impl NativeCfprefsdEngine {
 }
 
 #[derive(Debug, Default)]
-pub struct CfprefsdService;
+pub struct CfprefsdService {
+    engine: NativeCfprefsdEngine,
+}
 
 impl CfprefsdService {
+    pub fn new() -> Self {
+        Self {
+            engine: NativeCfprefsdEngine::new(),
+        }
+    }
+
+    pub fn with_root(root: PathBuf) -> Self {
+        Self {
+            engine: NativeCfprefsdEngine::with_root(root),
+        }
+    }
+
+    pub fn is_cfpreferences_request(bytes: &[u8]) -> bool {
+        let Some(root) = XpcDecoder::parse_root(bytes) else {
+            return false;
+        };
+        XpcDecoder::dictionary_get(root, b"CFPreferencesOperation")
+            .and_then(XpcDecoder::integer)
+            .is_some()
+    }
+
     /// Validate and parse a CFPreferences read request or batch.
     pub fn parse_read_request(bytes: &[u8]) -> Option<u32> {
         let root = XpcDecoder::parse_root(bytes)?;
@@ -637,20 +699,23 @@ impl SystemService for CfprefsdService {
         _process: &Process,
         connections: &[u32],
     ) -> bool {
-        connections.contains(&remote_dest) && Self::parse_read_request(payload).is_some()
+        connections.contains(&remote_dest) && Self::is_cfpreferences_request(payload)
     }
 
     fn handle_xpc(
         &self,
-        _payload: &[u8],
+        payload: &[u8],
         reply_port: u32,
         _remote_dest: u32,
         _process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<usize> {
-        Some(XpcEncoder::build_preferences_unavailable_reply(
-            reply_buf, reply_port,
-        ))
+        let reply = self.engine.handle_message(Some(payload), reply_port)?;
+        if reply.len() > reply_buf.len() {
+            return None;
+        }
+        reply_buf[..reply.len()].copy_from_slice(&reply);
+        Some(reply.len())
     }
 
     fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {
@@ -764,5 +829,72 @@ mod tests {
             .handle_message(Some(&payload), 0x103)
             .expect("bounded batch reply");
         assert!(XpcDecoder::parse_root(&reply[24..]).is_some());
+    }
+
+    #[test]
+    fn service_handles_write_read_list_and_batch_via_system_service() {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios_cfprefsd_svc_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = CfprefsdService::with_root(dir.clone());
+        let proc = Process::new(55, 1, 55);
+        let conn_port = 0x503u32;
+        let connections = [conn_port];
+
+        // Write op=2
+        let mut wbuf = [0u8; 512];
+        let mut wb = XpcReplyBuilder::new_simple(&mut wbuf, 0x103).unwrap();
+        wb.put_int64(b"CFPreferencesOperation", 2).unwrap();
+        wb.put_string(b"CFPreferencesDomain", b"com.example.demo")
+            .unwrap();
+        wb.put_string(b"CFPreferencesKey", b"Theme").unwrap();
+        wb.put_string(b"CFPreferencesValue", b"dark").unwrap();
+        let wlen = wb.finish().unwrap();
+        assert!(svc.can_handle_xpc(&wbuf[24..wlen], conn_port, &proc, &connections));
+        let mut reply_buf = vec![0u8; 4096];
+        let wreply_len = svc
+            .handle_xpc(&wbuf[24..wlen], 0x103, conn_port, &proc, &mut reply_buf)
+            .expect("write reply");
+        assert!(XpcDecoder::parse_root(&reply_buf[24..wreply_len]).is_some());
+
+        // Read op=1
+        let mut rbuf = [0u8; 512];
+        let mut rb = XpcReplyBuilder::new_simple(&mut rbuf, 0x103).unwrap();
+        rb.put_int64(b"CFPreferencesOperation", 1).unwrap();
+        rb.put_string(b"CFPreferencesDomain", b"com.example.demo")
+            .unwrap();
+        let rlen = rb.finish().unwrap();
+        assert!(svc.can_handle_xpc(&rbuf[24..rlen], conn_port, &proc, &connections));
+        let rreply_len = svc
+            .handle_xpc(&rbuf[24..rlen], 0x103, conn_port, &proc, &mut reply_buf)
+            .expect("read reply");
+        let root = XpcDecoder::parse_root(&reply_buf[24..rreply_len]).unwrap();
+        let vals =
+            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::string(XpcDecoder::dictionary_get(vals, b"Theme").unwrap()),
+            Some("dark")
+        );
+
+        // List domains op=4
+        let mut lbuf = [0u8; 256];
+        let mut lb = XpcReplyBuilder::new_simple(&mut lbuf, 0x103).unwrap();
+        lb.put_int64(b"CFPreferencesOperation", 4).unwrap();
+        let llen = lb.finish().unwrap();
+        assert!(svc.can_handle_xpc(&lbuf[24..llen], conn_port, &proc, &connections));
+        let lreply_len = svc
+            .handle_xpc(&lbuf[24..llen], 0x103, conn_port, &proc, &mut reply_buf)
+            .expect("list reply");
+        let lroot = XpcDecoder::parse_root(&reply_buf[24..lreply_len]).unwrap();
+        let list = XpcDecoder::dictionary_get(lroot, b"CFPreferencesDomainList").unwrap();
+        assert_eq!(list.kind, XPC_TYPE_ARRAY);
+        assert!(list.count >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

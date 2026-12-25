@@ -22,6 +22,7 @@ void InstallGuestSceneEventSource();
 struct GuestSceneCalls;
 bool EnsureGuestDisplayConfiguration(GuestSceneCalls &, void *screen);
 void *CreateGuestDisplayConfiguration(GuestSceneCalls &, bool *valid);
+double ResolveGuestDisplayScale(HmProcess *process, uint32_t pixelWidth, double fallbackScale = 0.0);
 void *AppleHidManagerForClient(void *, void *, void *token);
 void *AppleHidObserverForClient(void *, void *, void *token);
 void *CreateAppleHidDeliveryManager(GuestSceneCalls &);

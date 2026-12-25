@@ -17,11 +17,15 @@
 #endif
 
 extern "C" void hm_process_wait_dynamic_thread(const HmProcess *process, uint32_t timeout_ms);
+extern "C" bool hm_process_pop_any_dynamic_thread(const HmProcess *process, uint32_t max_slots,
+    uint32_t *out_slot, HmDynamicThreadStart *out_start);
 extern "C" uint64_t hm_process_workqueue_epoch(const HmProcess *process);
 extern "C" void hm_process_wait_workqueue(const HmProcess *process, uint64_t observed_epoch, uint32_t timeout_ms);
 extern "C" void hm_process_wake_workqueue(const HmProcess *process);
 extern "C" uint64_t hm_vpm_presented_frame_count();
 extern "C" void hm_vpm_pin_perf_cores(int tid);
+extern "C" void hm_thread_apply_darwin_qos(uint32_t darwin_qos, bool interactive, bool compositor_boost);
+extern "C" void hm_thread_pin_perf_cores_and_qos(int32_t nice_val, int32_t oh_qos);
 
 namespace hm::probe {
 
@@ -46,32 +50,21 @@ void SetGuestHostThreadName(char prefix, const GuestSessionState *session) {
     (void)session;
 #endif
 }
-void SetCurrentThreadQoS(int qosLevel) {
-#if defined(__linux__) || defined(__OHOS__)
-    using SetQosFn = int (*)(int);
-    static SetQosFn s_setQos = []() -> SetQosFn {
-        if (void *lib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
-            return reinterpret_cast<SetQosFn>(dlsym(lib, "OH_QoS_SetThreadQoS"));
-        }
-        return nullptr;
-    }();
-    if (s_setQos) {
-        (void)s_setQos(qosLevel);
-    }
-#else
-    (void)qosLevel;
-#endif
+void PromoteCurrentThreadToPerfCores(int niceVal, int qosLevel) {
+    hm_thread_pin_perf_cores_and_qos(niceVal, qosLevel);
 }
 
-void PromoteCurrentThreadToPerfCores(int niceVal, int qosLevel) {
-#if defined(__linux__) || defined(__OHOS__)
-    (void)setpriority(PRIO_PROCESS, 0, niceVal);
-    hm_vpm_pin_perf_cores(0);
-    SetCurrentThreadQoS(qosLevel);
-#else
-    (void)niceVal;
-    (void)qosLevel;
-#endif
+bool IsCompositorOrAssistiveSession(const GuestSessionState *session) {
+    if (!session) return false;
+    const uint32_t flags = session->profileFlags.load(std::memory_order_relaxed);
+    if ((flags & (static_cast<uint32_t>(kProfAssistiveTouch) |
+                  static_cast<uint32_t>(kProfBackboard) |
+                  static_cast<uint32_t>(kProfSpringBoard))) != 0) {
+        return true;
+    }
+    return !session->customArgv.empty() &&
+        (session->customArgv[0].find("assistivetouchd") != std::string::npos ||
+         session->customArgv[0].find("AssistiveTouch.app/") != std::string::npos);
 }
 
 void MaybePromoteForegroundWorker(const GuestSessionState *session, bool &applied) {
@@ -115,7 +108,7 @@ void ElevateAssistiveTouchWorkerPriority(const GuestSessionState *session) {
     if (isAssistive) {
         (void)setpriority(PRIO_PROCESS, 0, 1);
     }
-    SetCurrentThreadQoS(5);
+    hm_thread_apply_darwin_qos(6, true, true);
 #else
     (void)session;
 #endif
@@ -252,17 +245,29 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
         stopUnknownSyscall = true;
         uint32_t idleSpins = 0;
         bool perfBoostApplied = false;
+        const bool isInteractive = IsInteractivePrioritySession(session);
+        const bool isCompositorOrAssistive = IsCompositorOrAssistiveSession(session);
+        hm_thread_apply_darwin_qos(isInteractive ? 4U : 2U, isInteractive, isCompositorOrAssistive);
+        bool regReady = false;
+        uint64_t cachedStart = 0, cachedEntry = 0, cachedTsd = 0, cachedDq = 0;
+        uint32_t cachedLayout[2] {};
+        uint32_t attachedPort = 0;
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
             MaybePromoteForegroundWorker(session, perfBoostApplied);
-            uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
-            uint32_t layout[2] {};
-            // Check bsdthread registration outside `guestGate` so idle workers
-            // never contend against the root thread during dyld startup/exec.
-            if (!hm_process_get_bsdthread_registration(process, &start, &entry, &tsd, &dq) ||
-                !hm_process_pthread_layout(process, layout) || !tsd || layout[0] > Pthread) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
+            if (!regReady) {
+                // Check bsdthread registration outside `guestGate` so idle workers
+                // never contend against the root thread during dyld startup/exec.
+                if (!hm_process_get_bsdthread_registration(process, &cachedStart, &cachedEntry, &cachedTsd, &cachedDq) ||
+                    !hm_process_pthread_layout(process, cachedLayout) || !cachedTsd || cachedLayout[0] > Pthread) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                regReady = true;
             }
+            const uint64_t entry = cachedEntry;
+            const uint64_t tsd = cachedTsd;
+            const uint64_t dq = cachedDq;
+            const uint32_t (&layout)[2] = cachedLayout;
             GuestWaitEnter();
             if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
             const uint64_t wqEpoch = hm_process_workqueue_epoch(process);
@@ -340,11 +345,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
                 ++idleSpins;
-                const bool interactive = IsInteractivePrioritySession(session);
                 const bool inEarlyBoot = (hm_vpm_presented_frame_count() < 100);
                 const uint32_t sleepMs = inEarlyBoot
                     ? (idleSpins <= 16 ? 2 : 10)
-                    : (interactive ? 250 : 500);
+                    : (isInteractive ? 250 : 500);
                 hm_process_wait_workqueue(process, wqEpoch, sleepMs);
                 continue;
             }
@@ -414,16 +418,17 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 const uint32_t patchedPrio = priority | 0x0800U;
                 std::memcpy(event + 12, &patchedPrio, 4);
             }
-            uint32_t port = 0;
+            // Map the Darwin upcall QoS onto HarmonyOS QoS + big.LITTLE core affinity
+            // via the TLS-cached Rust scheduler (zero syscalls when tier is unchanged).
+            hm_thread_apply_darwin_qos(qos, isInteractive, isCompositorOrAssistive);
+            uint32_t port = attachedPort;
             if (!attached) {
                 port = hm_process_attach_thread(process, id, self + tsd);
                 if (!port) { worker.diagnostics = "thread-attachment-failed"; Stop(); GuestWaitLeave(); break; }
                 attached = true;
+                attachedPort = port;
                 const uint64_t machPort = port;
                 std::memcpy(reinterpret_cast<void *>(self + tsd + layout[1]), &machPort, 8);
-            } else {
-                HmDarwinTrap identity {}; identity.number = -27;
-                hm_darwin_dispatch(process, &identity); port = identity.result[0];
             }
             // Copy the 8-byte workloop ID immediately before the event list,
             // and place the worker's initial SP safely below any stack-allocated
@@ -736,14 +741,14 @@ void GuestWorkers::RunDynamic() {
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
         bool perfBoostApplied = false;
+        const bool isInteractive = IsInteractivePrioritySession(session);
+        const bool isCompositorOrAssistive = IsCompositorOrAssistiveSession(session);
+        hm_thread_apply_darwin_qos(isInteractive ? 5U : 2U, isInteractive, isCompositorOrAssistive);
         while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
             MaybePromoteForegroundWorker(session, perfBoostApplied);
             HmDynamicThreadStart start {};
             uint32_t slot = 0;
-            for (; slot < DynamicSlots; ++slot) {
-                if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
-            }
-            if (slot == DynamicSlots) {
+            if (!hm_process_pop_any_dynamic_thread(process, DynamicSlots, &slot, &start)) {
                 hm_process_wait_dynamic_thread(process, 500);
                 continue;
             }

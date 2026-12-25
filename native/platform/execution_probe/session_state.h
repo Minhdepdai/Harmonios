@@ -210,6 +210,11 @@ struct GuestSessionState {
     uint64_t textCursorOffset = 0;
     uint64_t textSelectStart = 0;
     uint64_t textSelectEnd = 0;
+    bool hasMarkedText = false;
+    uint64_t markedTextStart = 0;
+    uint64_t markedTextLength = 0;
+    bool hostKeyboardVisible = false;
+    double hostKeyboardHeight = 0.0;
     bool textTouchActive = false;
     bool textTouchWasFocused = false;
     bool textCursorDragging = false;
@@ -361,6 +366,8 @@ struct GuestSessionState {
     void *(*g_orig_fontWithNameSize)(void *,void *,void *,double)=nullptr;
     void *(*g_orig_fontWithDescriptorSize)(void *,void *,void *,double)=nullptr;
     void *(*g_orig_monospacedSystemFontOfSizeWeight)(void *,void *,double,double)=nullptr;
+    void *(*g_orig_preferredFontForTextStyle)(void *,void *,void *)=nullptr;
+    void *(*g_orig_preferredFontForTextStyleTrait)(void *,void *,void *,void *)=nullptr;
     void *(*g_orig_preferredLanguages)(void *,void *)=nullptr;
     void *(*g_orig_preferredLanguagesForCurrentUser)(void *,void *,bool)=nullptr;
     bool fontsRegistered=false;

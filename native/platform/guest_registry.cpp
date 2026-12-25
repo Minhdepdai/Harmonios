@@ -441,8 +441,11 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
             HmProbeResult result;
             const bool isHeadless = owner.session.headless.load(std::memory_order_relaxed);
             if (!isHeadless) {
-                const bool glassWanted = ReadPersistedLiquidGlassSetting(
-                    owner.cache.dataRoot, owner.sysroot, true);
+                const bool isFullSim = owner.cache.fullSimulatorRoot;
+                const char *standaloneGlassEnv = std::getenv("HM_STANDALONE_LIQUID_GLASS");
+                const bool glassWanted = isFullSim
+                    ? ReadPersistedLiquidGlassSetting(owner.cache.dataRoot, owner.sysroot, true)
+                    : (standaloneGlassEnv && standaloneGlassEnv[0] == '1');
                 hm_liquidGlassEnabled.store(glassWanted, std::memory_order_relaxed);
                 owner.cache.liquidGlassEnabled = glassWanted;
                 const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
@@ -691,7 +694,7 @@ bool hm_guest_registry_text_focus(uint64_t id) {
 }
 bool hm_guest_registry_text_input(uint64_t id,int32_t operation,const std::string &text,int32_t count) {
     auto record=Find(id);
-    if(!record || operation<0 || operation>3 || text.size()>16384 || count<0 || count>256) return false;
+    if(!record || operation<0 || operation>5 || text.size()>16384 || count<0 || count>256) return false;
     auto &session=record->owner->session;
     {
         std::lock_guard<std::mutex> lock(session.guestTextMutex);

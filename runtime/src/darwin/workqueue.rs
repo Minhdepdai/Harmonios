@@ -1,10 +1,13 @@
 //! Bounded outstanding ordinary libdispatch root-queue thread requests.
 use super::Process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(crate) struct State {
     requests: [AtomicU64; 32],
+    /// Bitmask of potentially non-empty slots in `requests` so idle workers
+    /// short-circuit in a single atomic load instead of scanning all 32 slots.
+    active_mask: AtomicU32,
 }
 
 impl State {
@@ -17,7 +20,7 @@ impl State {
         {
             return Err(22);
         }
-        for slot in &self.requests {
+        for (idx, slot) in self.requests.iter().enumerate() {
             let mut old = slot.load(Ordering::Acquire);
             loop {
                 if old != 0 && (old >> 32) as u32 != priority {
@@ -28,8 +31,14 @@ impl State {
                     .filter(|n| *n <= u16::MAX.into())
                     .ok_or(35u32)?;
                 let new = (u64::from(priority) << 32) | u64::from(total);
-                match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return Ok(()),
+                match slot.compare_exchange_weak(old, new, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(_) => {
+                        let bit = 1u32 << idx;
+                        if old == 0 || (self.active_mask.load(Ordering::Acquire) & bit) == 0 {
+                            self.active_mask.fetch_or(bit, Ordering::SeqCst);
+                        }
+                        return Ok(());
+                    }
                     Err(actual) => old = actual,
                 }
             }
@@ -38,12 +47,36 @@ impl State {
     }
 
     fn pop(&self) -> Option<u32> {
-        for slot in &self.requests {
+        let mut mask = self.active_mask.load(Ordering::Acquire);
+        if mask == 0 {
+            return None;
+        }
+        // Traverse set bits in ascending index order to preserve slot FIFO order.
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            let bit = 1u32 << idx;
+            mask &= !bit;
+            let slot = &self.requests[idx];
             let mut old = slot.load(Ordering::Acquire);
+            if old == 0 {
+                self.active_mask.fetch_and(!bit, Ordering::SeqCst);
+                if slot.load(Ordering::SeqCst) != 0 {
+                    self.active_mask.fetch_or(bit, Ordering::SeqCst);
+                }
+                continue;
+            }
             while old != 0 {
                 let new = if old as u32 == 1 { 0 } else { old - 1 };
                 match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return Some((old >> 32) as u32),
+                    Ok(_) => {
+                        if new == 0 {
+                            self.active_mask.fetch_and(!bit, Ordering::SeqCst);
+                            if slot.load(Ordering::SeqCst) != 0 {
+                                self.active_mask.fetch_or(bit, Ordering::SeqCst);
+                            }
+                        }
+                        return Some((old >> 32) as u32);
+                    }
                     Err(actual) => old = actual,
                 }
             }

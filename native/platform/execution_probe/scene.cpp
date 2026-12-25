@@ -13,6 +13,11 @@ extern "C" unsigned hm_iokit_rejected_tokens(unsigned char *, unsigned);
 
 namespace hm::probe {
 
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+void UpdateStandaloneInitContextDisplay(GuestSceneCalls &calls, void *displayConfig);
+void *BuildCompleteStandaloneTraitCollection(GuestSceneCalls &calls, void *baseTraits);
+#endif
+
 // Experimental scene bring-up after the original App run has stopped. This
 // may invoke lifecycle callbacks; it never establishes a rendered-frame claim.
 extern "C" int HmProbeUiScene()
@@ -763,9 +768,26 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // The pseudo scene starts without any display configuration, so
                     // UIKit refuses to attach a window scene. Populate the real host
                     // panel geometry, scale and refresh rate on the scene settings.
-                    void *sceneDisplay = checkSettings ? callObject(checkSettings, "displayConfiguration") : nullptr;
+                    const bool isStandaloneScene =
+                        !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire);
+                    auto readRealSettingsDisplay = [&](void *settingsObj) -> void * {
+                        if (!settingsObj) return nullptr;
+                        if (isStandaloneScene) {
+                            const uint64_t origDispImp =
+                                CurrentSession().origFbsSettingsDisplayConfig.load(std::memory_order_acquire);
+                            if (origDispImp) {
+                                using OrigDispFn = void *(*)(void *, void *);
+                                SyncCurrentGuestX18();
+                                return reinterpret_cast<OrigDispFn>(hm_pac_sign_pointer(origDispImp, 0, 0))(
+                                    settingsObj, selector("displayConfiguration"));
+                            }
+                        }
+                        return callObject(settingsObj, "displayConfiguration");
+                    };
+                    void *sceneDisplay = readRealSettingsDisplay(checkSettings);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "fbsScene displayConfiguration=%{public}p", sceneDisplay);
+                        "fbsScene displayConfiguration=%{public}p (standalone=%{public}d)",
+                        sceneDisplay, isStandaloneScene ? 1 : 0);
                     if (!sceneDisplay && checkSettings) {
                         bool hostDisplayValid = false;
                         void *hostDisplay = CreateGuestDisplayConfiguration(*this, &hostDisplayValid);
@@ -776,6 +798,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             hostDisplay, hostDisplayValid ? 1 : 0, setter ? 1 : 0,
                             settingsType ? settingsType : "null");
                         if (hostDisplay) {
+                            if (isStandaloneScene) {
+                                UpdateStandaloneInitContextDisplay(*this, hostDisplay);
+                            }
                             // The live settings object is an immutable snapshot, so
                             // edit a mutable copy and hand it back through the scene
                             // host update path instead of mutating it in place.
@@ -869,8 +894,49 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                             if (auto occImp = lookup(checkSettings, "setOccluded:")) {
                                                 reinterpret_cast<SetBool>(occImp)(checkSettings, selector("setOccluded:"), false);
                                             }
+                                            if (isStandaloneScene) {
+                                                using SetInt = void (*)(void *, void *, int64_t);
+                                                using SetUInt = void (*)(void *, void *, uint64_t);
+                                                const int32_t rawStyle = CurrentSession().interfaceStyle.load(std::memory_order_acquire);
+                                                const int64_t effStyle = rawStyle > 0 ? static_cast<int64_t>(rawStyle) : 1;
+                                                if (auto styleImp = lookup(checkSettings, "setUserInterfaceStyle:")) {
+                                                    reinterpret_cast<SetInt>(styleImp)(
+                                                        checkSettings, selector("setUserInterfaceStyle:"), effStyle);
+                                                }
+                                                if (auto ioImp = lookup(checkSettings, "setInterfaceOrientation:")) {
+                                                    reinterpret_cast<SetInt>(ioImp)(
+                                                        checkSettings, selector("setInterfaceOrientation:"), 1);
+                                                }
+                                                if (auto doImp = lookup(checkSettings, "setDeviceOrientation:")) {
+                                                    reinterpret_cast<SetInt>(doImp)(
+                                                        checkSettings, selector("setDeviceOrientation:"), 1);
+                                                }
+                                                if (auto artImp = lookup(checkSettings, "setArtworkSubtype:")) {
+                                                    reinterpret_cast<SetUInt>(artImp)(
+                                                        checkSettings, selector("setArtworkSubtype:"), 2622ULL);
+                                                }
+                                                if (lookup(checkSettings, "setCornerRadiusConfiguration:")) {
+                                                    if (void *crCls = getClass("BSCornerRadiusConfiguration")) {
+                                                        if (void *crAlloc = callObject(crCls, "alloc")) {
+                                                            if (void *crInit = lookup(crAlloc, "initWithTopLeft:bottomLeft:bottomRight:topRight:")) {
+                                                                using InitCrFn = void *(*)(void *, void *, double, double, double, double);
+                                                                SyncCurrentGuestX18();
+                                                                if (void *cr = reinterpret_cast<InitCrFn>(crInit)(
+                                                                        crAlloc, selector("initWithTopLeft:bottomLeft:bottomRight:topRight:"),
+                                                                        55.0, 55.0, 55.0, 55.0)) {
+                                                                    callObjects(checkSettings, "setCornerRadiusConfiguration:", cr);
+                                                                    callObject(cr, "release");
+                                                                }
+                                                            } else {
+                                                                callObject(crAlloc, "release");
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            *flag = previous;
                                             activeProbe = previousMutableProbe;
-                                            void *applied = callObject(checkSettings, "displayConfiguration");
+                                            void *applied = readRealSettingsDisplay(checkSettings);
                                             OH_LOG_Print(LOG_APP, applied ? LOG_INFO : LOG_WARN, 0x484d,
                                                 "HarmoniosScene",
                                                 "Scene settings display applied=%{public}p previousMutable=%{public}u",
@@ -908,8 +974,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                             callObjects(fbsScene, "configureParameters:", mutableParameters);
                                         }
                                         activeProbe = previousParameterProbe;
-                                        void *applied = callObject(callObject(fbsScene, "settings"),
-                                            "displayConfiguration");
+                                        void *applied = readRealSettingsDisplay(callObject(fbsScene, "settings"));
                                         OH_LOG_Print(LOG_APP, applied ? LOG_INFO : LOG_WARN, 0x484d,
                                             "HarmoniosScene",
                                             "Scene display configuration applied=%{public}p", applied);
@@ -939,6 +1004,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                     }
                                     void *screenConfiguration =
                                         callObject(mainScreen, "displayConfiguration");
+                                    if (isStandaloneScene && screenConfiguration) {
+                                        UpdateStandaloneInitContextDisplay(*this, screenConfiguration);
+                                    }
                                     void *screenTraits = lookup(mainScreen, "traitCollection") ?
                                         callObject(mainScreen, "traitCollection") : nullptr;
                                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -954,11 +1022,57 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             callObject(hostDisplay, "release");
                         }
                     }
+                    if (isStandaloneScene && checkSettings) {
+                        void *uiScreenClass = getClass("UIScreen");
+                        void *mainScreen = uiScreenClass ? callObject(uiScreenClass, "mainScreen") : nullptr;
+                        if (mainScreen) {
+                            void *screenConfig = callObject(mainScreen, "displayConfiguration");
+                            void *screenTraits = lookup(mainScreen, "traitCollection") ?
+                                callObject(mainScreen, "traitCollection") : nullptr;
+                            if (!screenConfig || !screenTraits) {
+                                void *applied = callObject(checkSettings, "displayConfiguration");
+                                if (applied && lookup(mainScreen, "setDisplayConfiguration:")) {
+                                    callObjects(mainScreen, "setDisplayConfiguration:", applied);
+                                } else {
+                                    EnsureGuestDisplayConfiguration(*this, mainScreen);
+                                }
+                                screenConfig = callObject(mainScreen, "displayConfiguration");
+                                screenTraits = lookup(mainScreen, "traitCollection") ?
+                                    callObject(mainScreen, "traitCollection") : nullptr;
+                            }
+                            if (screenConfig) {
+                                UpdateStandaloneInitContextDisplay(*this, screenConfig);
+                            }
+                            int64_t idiom = -1, tStyle = 0;
+                            double tScale = 0.0;
+                            if (screenTraits) {
+                                if (auto imp = lookup(screenTraits, "userInterfaceIdiom")) {
+                                    SyncCurrentGuestX18();
+                                    idiom = reinterpret_cast<int64_t (*)(void *, void *)>(imp)(
+                                        screenTraits, selector("userInterfaceIdiom"));
+                                }
+                                if (auto imp = lookup(screenTraits, "userInterfaceStyle")) {
+                                    SyncCurrentGuestX18();
+                                    tStyle = reinterpret_cast<int64_t (*)(void *, void *)>(imp)(
+                                        screenTraits, selector("userInterfaceStyle"));
+                                }
+                                if (auto imp = lookup(screenTraits, "displayScale")) {
+                                    SyncCurrentGuestX18();
+                                    tScale = reinterpret_cast<double (*)(void *, void *)>(imp)(
+                                        screenTraits, selector("displayScale"));
+                                }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "[TUNE] Ensure mainScreen display=%{public}p traits=%{public}p idiom=%{public}lld style=%{public}lld scale=%{public}.2f",
+                                screenConfig, screenTraits, (long long)idiom, (long long)tStyle, tScale);
+                        }
+                    }
                     // FrontBoard accepts the system appearance before the scene
                     // connects. Republishing it on a connected synthetic scene
                     // can reenter FrontBoard's settings coalescing.
-                    const int32_t style = CurrentSession().interfaceStyle.load(std::memory_order_acquire);
-                    if (style != 0) PublishGuestInterfaceStyle(*this, fbsScene, style);
+                    const int32_t rawStyle = CurrentSession().interfaceStyle.load(std::memory_order_acquire);
+                    const int32_t effectiveStyle = (isStandaloneScene && rawStyle <= 0) ? 1 : rawStyle;
+                    if (effectiveStyle != 0) PublishGuestInterfaceStyle(*this, fbsScene, effectiveStyle);
                     {
                         auto &sess = CurrentSession();
                         const double safeTop = sess.g_safeTop.load(std::memory_order_acquire);
@@ -968,8 +1082,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         uint32_t pw = 0, ph = 0;
                         double logicalW = 0, logicalH = 0;
                         if (hm_harmony_surface_get_geometry(&pw, &ph) && pw && ph) {
-                            const double scale = hm_process_display_scale(activeProcess ? activeProcess : sess.g_activeProcess);
-                            const double effScale = (scale > 0.5 && scale <= 6.0) ? scale : 3.0;
+                            const double effScale = ResolveGuestDisplayScale(
+                                activeProcess ? activeProcess : sess.g_activeProcess, pw, 3.0);
                             logicalW = double(pw) / effScale;
                             logicalH = double(ph) / effScale;
                         }
@@ -1157,16 +1271,46 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     if (scene && fbsScene) {
                         callObjects(scene, "_setFBSScene:", fbsScene);
                     }
-                    if (scene && !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+                    if (scene && isStandaloneScene) {
                         void *sceneScreen = lookup(scene, "screen") ? callObject(scene, "screen") : nullptr;
-                        if (!sceneScreen) {
-                            if (void *uiScreenCls = getClass("UIScreen")) {
-                                if (void *mainScreen = callObject(uiScreenCls, "mainScreen")) {
-                                    if (lookup(scene, "_setScreen:")) {
-                                        callObjects(scene, "_setScreen:", mainScreen);
-                                    } else if (lookup(scene, "setScreen:")) {
-                                        callObjects(scene, "setScreen:", mainScreen);
-                                    }
+                        void *uiScreenCls = getClass("UIScreen");
+                        void *mainScreen = uiScreenCls ? callObject(uiScreenCls, "mainScreen") : nullptr;
+                        if (!sceneScreen && mainScreen) {
+                            if (lookup(scene, "_setScreen:")) {
+                                callObjects(scene, "_setScreen:", mainScreen);
+                            } else if (lookup(scene, "setScreen:")) {
+                                callObjects(scene, "setScreen:", mainScreen);
+                            }
+                        }
+                        // Pre-initialize UIKit scene components (display/trait/Solarium/statusBar)
+                        // BEFORE scene:willConnectToSession:options: so UITabBarController / UIGlassEffect
+                        // never observes uninitialized nil scene component fields in standalone mode.
+                        if (lookup(scene, "_initializeSceneComponents")) {
+                            sigjmp_buf compJump;
+                            auto *prevCompProbe = activeProbe;
+                            if (sigsetjmp(compJump, 1) == 0) {
+                                activeProbe = &compJump;
+                                callObject(scene, "_initializeSceneComponents");
+                                activeProbe = prevCompProbe;
+                            } else {
+                                activeProbe = prevCompProbe;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "[TUNE] Pre-willConnect _initializeSceneComponents faulted; continuing");
+                            }
+                        }
+                        // Seed UITraitCollection.currentTraitCollection with complete iPhone traits
+                        // so controllers created before window attachment (e.g. TabBarController in
+                        // scene:willConnectToSession:options:) resolve valid Solarium/CoreUI/DynamicType traits.
+                        void *baseTraits = lookup(scene, "traitCollection")
+                            ? callObject(scene, "traitCollection") : nullptr;
+                        if (!baseTraits && mainScreen && lookup(mainScreen, "traitCollection")) {
+                            baseTraits = callObject(mainScreen, "traitCollection");
+                        }
+                        void *completeTraits = BuildCompleteStandaloneTraitCollection(*this, baseTraits);
+                        if (completeTraits) {
+                            if (void *tcCls = getClass("UITraitCollection")) {
+                                if (lookup(tcCls, "setCurrentTraitCollection:")) {
+                                    callObjects(tcCls, "setCurrentTraitCollection:", completeTraits);
                                 }
                             }
                         }

@@ -15,7 +15,8 @@ use crate::metal_objc::{
     hm_metal_objc_queue_command_buffer, HmMetalRenderPassInfoEx,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureMeta {
@@ -43,31 +44,45 @@ struct ActiveEncoder {
     state: RenderEncoderState,
 }
 
-struct BridgeState {
-    textures: HashMap<u64, TextureMeta>,
+struct CbState {
     /// CommandBuffer handle -> list of IOSurface IDs written by passes/blits/computes in this CB.
     cb_written_iosurfaces: HashMap<u64, Vec<u32>>,
     /// Per-PID O(1) FIFO queue of committed command buffers awaiting completion callbacks.
     pending_cbs: HashMap<u32, VecDeque<PendingCommandBuffer>>,
-    /// Active render encoders tracked for inline blur/glass & state replay (keyed by objc_ptr).
-    encoders: HashMap<usize, ActiveEncoder>,
 }
 
-impl BridgeState {
+impl CbState {
     fn new() -> Self {
         Self {
-            textures: HashMap::with_capacity(512),
             cb_written_iosurfaces: HashMap::with_capacity(64),
             pending_cbs: HashMap::with_capacity(32),
-            encoders: HashMap::with_capacity(16),
         }
     }
 }
 
-static STATE: OnceLock<Mutex<BridgeState>> = OnceLock::new();
+static TEXTURES: OnceLock<RwLock<HashMap<u64, TextureMeta>>> = OnceLock::new();
+static CB_STATE: OnceLock<Mutex<CbState>> = OnceLock::new();
+static ENCODERS: OnceLock<Mutex<HashMap<usize, ActiveEncoder>>> = OnceLock::new();
+static IOSURFACE_TEXTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GLASS_TEXTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_ENCODER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn state() -> &'static Mutex<BridgeState> {
-    STATE.get_or_init(|| Mutex::new(BridgeState::new()))
+fn textures() -> &'static RwLock<HashMap<u64, TextureMeta>> {
+    TEXTURES.get_or_init(|| RwLock::new(HashMap::with_capacity(512)))
+}
+
+fn cb_state() -> &'static Mutex<CbState> {
+    CB_STATE.get_or_init(|| Mutex::new(CbState::new()))
+}
+
+fn encoders() -> &'static Mutex<HashMap<usize, ActiveEncoder>> {
+    ENCODERS.get_or_init(|| Mutex::new(HashMap::with_capacity(16)))
+}
+
+/// Lock-free check indicating whether any IOSurface-backed Metal texture is currently registered.
+#[inline]
+pub fn has_any_iosurface_textures() -> bool {
+    IOSURFACE_TEXTURE_COUNT.load(Ordering::Acquire) != 0
 }
 
 // ============================================================================
@@ -85,17 +100,25 @@ pub extern "C" fn hm_gpu_texture_register(
     if tex_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.textures.insert(
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    let preserved_glass_id = map.get(&tex_handle).map(|m| m.glass_id).unwrap_or(0);
+    let prev = map.insert(
         tex_handle,
         TextureMeta {
             iosurface_id,
-            glass_id: 0,
+            glass_id: preserved_glass_id,
             width,
             height,
             pixel_format,
         },
     );
+    let was_iosurf = prev.is_some_and(|m| m.iosurface_id != 0);
+    let now_iosurf = iosurface_id != 0;
+    if !was_iosurf && now_iosurf {
+        IOSURFACE_TEXTURE_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else if was_iosurf && !now_iosurf {
+        IOSURFACE_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[no_mangle]
@@ -103,9 +126,23 @@ pub extern "C" fn hm_gpu_texture_inherit_view(parent_handle: u64, view_handle: u
     if parent_handle == 0 || view_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&meta) = st.textures.get(&parent_handle) {
-        st.textures.insert(view_handle, meta);
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&meta) = map.get(&parent_handle) {
+        let prev = map.insert(view_handle, meta);
+        let was_iosurf = prev.is_some_and(|m| m.iosurface_id != 0);
+        let now_iosurf = meta.iosurface_id != 0;
+        if !was_iosurf && now_iosurf {
+            IOSURFACE_TEXTURE_COUNT.fetch_add(1, Ordering::AcqRel);
+        } else if was_iosurf && !now_iosurf {
+            IOSURFACE_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        let was_glass = prev.is_some_and(|m| m.glass_id != 0);
+        let now_glass = meta.glass_id != 0;
+        if !was_glass && now_glass {
+            GLASS_TEXTURE_COUNT.fetch_add(1, Ordering::AcqRel);
+        } else if was_glass && !now_glass {
+            GLASS_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -114,19 +151,26 @@ pub extern "C" fn hm_gpu_texture_set_glass_id(tex_handle: u64, glass_id: u8) {
     if tex_handle == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.textures.entry(tex_handle).or_default().glass_id = glass_id;
+    let mut map = textures().write().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(tex_handle).or_default();
+    let was_glass = entry.glass_id != 0;
+    let now_glass = glass_id != 0;
+    entry.glass_id = glass_id;
+    if !was_glass && now_glass {
+        GLASS_TEXTURE_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else if was_glass && !now_glass {
+        GLASS_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_texture_get_iosurface_id(tex_handle: u64) -> u32 {
-    if tex_handle == 0 {
+    if tex_handle == 0 || IOSURFACE_TEXTURE_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    state()
-        .lock()
+    textures()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .textures
         .get(&tex_handle)
         .map(|m| m.iosurface_id)
         .unwrap_or(0)
@@ -134,13 +178,12 @@ pub extern "C" fn hm_gpu_texture_get_iosurface_id(tex_handle: u64) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_texture_get_glass_id(tex_handle: u64) -> u8 {
-    if tex_handle == 0 {
+    if tex_handle == 0 || GLASS_TEXTURE_COUNT.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    state()
-        .lock()
+    textures()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .textures
         .get(&tex_handle)
         .map(|m| m.glass_id)
         .unwrap_or(0)
@@ -151,11 +194,18 @@ pub extern "C" fn hm_gpu_texture_unregister(tex_handle: u64) {
     if tex_handle == 0 {
         return;
     }
-    state()
-        .lock()
+    let removed = textures()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .textures
         .remove(&tex_handle);
+    if let Some(meta) = removed {
+        if meta.iosurface_id != 0 {
+            IOSURFACE_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        if meta.glass_id != 0 {
+            GLASS_TEXTURE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 // ============================================================================
@@ -164,16 +214,17 @@ pub extern "C" fn hm_gpu_texture_unregister(tex_handle: u64) {
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_cb_note_texture_write(cb_handle: u64, tex_handle: u64) {
-    if cb_handle == 0 || tex_handle == 0 {
+    if cb_handle == 0 || tex_handle == 0 || IOSURFACE_TEXTURE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let sid = st
-        .textures
+    let sid = textures()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&tex_handle)
         .map(|m| m.iosurface_id)
         .unwrap_or(0);
     if sid != 0 {
+        let mut st = cb_state().lock().unwrap_or_else(|e| e.into_inner());
         let list = st.cb_written_iosurfaces.entry(cb_handle).or_default();
         if !list.contains(&sid) {
             list.push(sid);
@@ -186,7 +237,7 @@ pub extern "C" fn hm_gpu_cb_flush_iosurface_writes(cb_handle: u64) {
     if cb_handle == 0 {
         return;
     }
-    let sids = state()
+    let sids = cb_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cb_written_iosurfaces
@@ -203,7 +254,7 @@ pub extern "C" fn hm_gpu_cb_enqueue_pending(pid: u32, cb_handle: u64, objc_ptr: 
     if cb_handle == 0 || objc_ptr == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = cb_state().lock().unwrap_or_else(|e| e.into_inner());
     st.pending_cbs
         .entry(pid)
         .or_default()
@@ -230,15 +281,12 @@ pub unsafe extern "C" fn hm_gpu_cb_drain_completed(
     }
     // Snapshot candidates for this PID under the lock, check status outside the lock.
     let candidates: Vec<PendingCommandBuffer> = {
-        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let st = cb_state().lock().unwrap_or_else(|e| e.into_inner());
         match st.pending_cbs.get(&pid) {
-            Some(q) => q.iter().copied().collect(),
-            None => return 0,
+            Some(q) if !q.is_empty() => q.iter().copied().collect(),
+            _ => return 0,
         }
     };
-    if candidates.is_empty() {
-        return 0;
-    }
     let mut completed = Vec::new();
     for item in candidates {
         let status = unsafe { hm_metal_objc_command_buffer_status(item.cb_handle) };
@@ -254,7 +302,7 @@ pub unsafe extern "C" fn hm_gpu_cb_drain_completed(
         return 0;
     }
     {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = cb_state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = st.pending_cbs.get_mut(&pid) {
             q.retain(|e| !completed.iter().any(|c| c.objc_ptr == e.objc_ptr));
         }
@@ -268,9 +316,18 @@ pub unsafe extern "C" fn hm_gpu_cb_drain_completed(
 #[no_mangle]
 pub extern "C" fn hm_gpu_pid_cleanup(pid: u32) {
     glass_registry::clear_pid(pid);
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.pending_cbs.remove(&pid);
-    st.encoders.retain(|_, enc| enc.pid != pid);
+    cb_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_cbs
+        .remove(&pid);
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    let before = encs.len();
+    encs.retain(|_, enc| enc.pid != pid);
+    let removed = before - encs.len();
+    if removed > 0 {
+        ACTIVE_ENCODER_COUNT.fetch_sub(removed, Ordering::AcqRel);
+    }
 }
 
 // ============================================================================
@@ -307,8 +364,12 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
     if info.stencil.texture != 0 {
         info.stencil.load_action = 1;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(meta) = st.textures.get(&target_texture) {
+    if let Some(meta) = textures()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&target_texture)
+        .copied()
+    {
         if meta.width >= 300 && meta.height >= 300 {
             glass_registry::set_screen_target_size(meta.width, meta.height);
             glass_registry::next_frame_epoch();
@@ -317,7 +378,8 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
     if !glass_registry::has_any() {
         return;
     }
-    st.encoders.insert(
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = encs.insert(
         objc_ptr,
         ActiveEncoder {
             pid,
@@ -329,15 +391,18 @@ pub unsafe extern "C" fn hm_gpu_encoder_begin(
             state: RenderEncoderState::default(),
         },
     );
+    if prev.is_none() {
+        ACTIVE_ENCODER_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_pipeline(objc_ptr: usize, pipeline: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.pipeline = pipeline;
     }
 }
@@ -352,22 +417,22 @@ pub extern "C" fn hm_gpu_encoder_set_viewport(
     zn: f64,
     zf: f64,
 ) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.viewport = Some([ox, oy, w, h, zn, zf]);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_scissor(objc_ptr: usize, x: u64, y: u64, w: u64, h: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.scissor = Some([x, y, w, h]);
     }
 }
@@ -380,11 +445,11 @@ pub extern "C" fn hm_gpu_encoder_set_buffer(
     handle: u64,
     offset: u64,
 ) {
-    if index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
+    if index >= MAX_BINDING_SLOTS || ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_buf[index].set_buffer(handle, offset);
         } else {
@@ -400,11 +465,11 @@ pub extern "C" fn hm_gpu_encoder_set_buffer_offset(
     index: usize,
     offset: u64,
 ) {
-    if index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
+    if index >= MAX_BINDING_SLOTS || ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_buf[index].set_offset(offset);
         } else {
@@ -421,12 +486,15 @@ pub unsafe extern "C" fn hm_gpu_encoder_set_bytes(
     bytes: *const u8,
     len: usize,
 ) {
-    if bytes.is_null() || index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
+    if bytes.is_null()
+        || index >= MAX_BINDING_SLOTS
+        || ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0
+    {
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_buf[index].set_bytes(slice);
         } else {
@@ -442,16 +510,16 @@ pub extern "C" fn hm_gpu_encoder_set_texture(
     index: usize,
     tex_handle: u64,
 ) {
-    if index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
+    if index >= MAX_BINDING_SLOTS || ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let glass_id = if stage != 0 && tex_handle != 0 {
-        st.textures.get(&tex_handle).map(|m| m.glass_id).unwrap_or(0)
+        hm_gpu_texture_get_glass_id(tex_handle)
     } else {
         0
     };
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_tex[index] = Some(tex_handle);
         } else {
@@ -467,11 +535,11 @@ pub extern "C" fn hm_gpu_encoder_set_sampler(
     index: usize,
     sampler: u64,
 ) {
-    if index >= MAX_BINDING_SLOTS || !glass_registry::has_any() {
+    if index >= MAX_BINDING_SLOTS || ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         if stage == 0 {
             enc.state.v_samp[index] = Some(sampler);
         } else {
@@ -482,66 +550,66 @@ pub extern "C" fn hm_gpu_encoder_set_sampler(
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_depth_stencil(objc_ptr: usize, ds: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.depth_stencil = Some(ds);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_stencil_ref(objc_ptr: usize, front: u32, back: u32) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.stencil_ref = Some((front, back));
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_cull_mode(objc_ptr: usize, mode: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.cull_mode = Some(mode);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_front_face(objc_ptr: usize, winding: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.front_face = Some(winding);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_triangle_fill(objc_ptr: usize, mode: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.triangle_fill = Some(mode);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn hm_gpu_encoder_set_depth_clip(objc_ptr: usize, mode: u64) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.depth_clip = Some(mode);
     }
 }
@@ -554,11 +622,11 @@ pub extern "C" fn hm_gpu_encoder_set_blend_color(
     b: f32,
     a: f32,
 ) {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+    let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(enc) = encs.get_mut(&objc_ptr) {
         enc.state.blend_color = Some([r, g, b, a]);
     }
 }
@@ -583,8 +651,8 @@ unsafe fn flush_glass_batch_internal(
 ) -> HmGpuDrawAction {
     let mut out = HmGpuDrawAction::default();
     let (batch, blur_epoch, dev_h, q_h, old_cmd_h, target_tex, pass_info) = {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(enc) = st.encoders.get_mut(&objc_ptr) else {
+        let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(enc) = encs.get_mut(&objc_ptr) else {
             return out;
         };
         if enc.state.pending_glass.is_empty() {
@@ -636,11 +704,9 @@ unsafe fn flush_glass_batch_internal(
         let h = unsafe { hm_metal_objc_command_buffer_render_encoder_ex(new_cmd_h, &pass_info) };
         if h != 0 {
             // Clone encoder state under the lock and DROP the lock before replaying!
-            // `replay_onto` calls `hm_metal_objc_encoder_set_fragment_texture`, which
-            // calls back into `hm_gpu_texture_get_iosurface_id` -> `state().lock()`.
             let snapshot = {
-                let st = state().lock().unwrap_or_else(|e| e.into_inner());
-                st.encoders.get(&objc_ptr).map(|enc| enc.state.clone())
+                let encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+                encs.get(&objc_ptr).map(|enc| enc.state.clone())
             };
             if let Some(enc_state) = snapshot {
                 unsafe { enc_state.replay_onto(h) };
@@ -652,8 +718,8 @@ unsafe fn flush_glass_batch_internal(
     };
 
     {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(enc) = st.encoders.get_mut(&objc_ptr) {
+        let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(enc) = encs.get_mut(&objc_ptr) {
             enc.cmd_handle = new_cmd_h;
         }
     }
@@ -669,12 +735,12 @@ pub unsafe extern "C" fn hm_gpu_encoder_before_draw(
     old_enc_handle: u64,
 ) -> HmGpuDrawAction {
     crate::gpu::record_draw();
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return HmGpuDrawAction::default();
     }
     let need_flush = {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(enc) = st.encoders.get_mut(&objc_ptr) else {
+        let mut encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(enc) = encs.get_mut(&objc_ptr) else {
             return HmGpuDrawAction::default();
         };
         let gid = enc.state.bound_glass_id;
@@ -715,13 +781,12 @@ pub unsafe extern "C" fn hm_gpu_encoder_end(
     objc_ptr: usize,
     old_enc_handle: u64,
 ) -> HmGpuDrawAction {
-    if !glass_registry::has_any() {
+    if ACTIVE_ENCODER_COUNT.load(Ordering::Acquire) == 0 {
         return HmGpuDrawAction::default();
     }
     let has_pending = {
-        let st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.encoders
-            .get(&objc_ptr)
+        let encs = encoders().lock().unwrap_or_else(|e| e.into_inner());
+        encs.get(&objc_ptr)
             .map(|e| !e.state.pending_glass.is_empty())
             .unwrap_or(false)
     };
@@ -730,11 +795,13 @@ pub unsafe extern "C" fn hm_gpu_encoder_end(
     } else {
         HmGpuDrawAction::default()
     };
-    state()
+    let removed = encoders()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .encoders
         .remove(&objc_ptr);
+    if removed.is_some() {
+        ACTIVE_ENCODER_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
     action
 }
 

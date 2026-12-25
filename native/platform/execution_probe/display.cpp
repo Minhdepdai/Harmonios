@@ -112,12 +112,34 @@ hm::graphics::CGRect Rect(GuestSceneCalls &calls, void *object, const char *name
 }
 }
 
+double ResolveGuestDisplayScale(HmProcess *process, uint32_t pixelWidth, double fallbackScale)
+{
+    auto &session = CurrentSession();
+    const bool fullSim = session.fullSimulatorProcess.load(std::memory_order_acquire);
+    double scale = hm_process_display_scale(process ? process : session.g_activeProcess);
+    if ((!std::isfinite(scale) || scale <= 0.5) && std::isfinite(fallbackScale) && fallbackScale > 0.5) {
+        scale = fallbackScale;
+    }
+    if (!fullSim) {
+        const double hostRatio = session.hostSurfacePixelRatio.load(std::memory_order_acquire);
+        if (std::isfinite(hostRatio) && hostRatio > 1.05 && hostRatio <= 6.0) {
+            scale = hostRatio;
+        } else if (pixelWidth > 0 && pixelWidth < 1000 && std::isfinite(scale) && scale > 2.0) {
+            scale = 2.0;
+        }
+    }
+    if (!std::isfinite(scale) || scale <= 0.5 || scale > 6.0) {
+        scale = (!fullSim && pixelWidth > 0 && pixelWidth < 1000) ? 2.0 : 3.0;
+    }
+    return scale;
+}
+
 void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
 {
     if (validOut) *validOut=false;
     uint32_t width=0,height=0;
-    double scale=hm_process_display_scale(CurrentSession().g_activeProcess);
     bool haveGeom = hm_harmony_surface_get_geometry(&width,&height) && width && height;
+    double fallbackScale = 0.0;
 
     uint32_t hz=0;uint64_t displayId=0;
 #if defined(__OHOS__)
@@ -134,10 +156,11 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
             height=static_cast<uint32_t>(dh);
             haveGeom=true;
         }
-        if ((!std::isfinite(scale) || scale<=0) && getScale && getScale(&ds)==DISPLAY_MANAGER_OK && ds>0.0f) {
-            scale=double(ds);
+        if (getScale && getScale(&ds)==DISPLAY_MANAGER_OK && ds>0.0f) {
+            fallbackScale=double(ds);
         }
     }
+    double scale = ResolveGuestDisplayScale(CurrentSession().g_activeProcess, width, fallbackScale);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host geometry %{public}ux%{public}u scale=%{public}.3f library=%{public}p",width,height,scale,library);
     if (!library || !haveGeom || !std::isfinite(scale) || scale<=0) {
         if (library) dlclose(library);
@@ -159,6 +182,7 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
     dlclose(library);
     if (!hostReady) return nullptr;
 #else
+    double scale = ResolveGuestDisplayScale(CurrentSession().g_activeProcess, width, fallbackScale);
     hz = 60;
     displayId = 0;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host geometry %{public}ux%{public}u scale=%{public}.3f rate=%{public}u",width,height,scale,hz);

@@ -15,6 +15,16 @@ size_t hm_share_poll_request(uint64_t handle, char *outJson, size_t capacity);
 bool hm_share_post_result(uint64_t handle, uint64_t requestId, bool completed);
 bool hm_share_post_open_url(uint64_t handle, const char *url);
 bool hm_share_poll_outbound_url(uint64_t handle, char *outUrl, size_t urlCap, char *outBundleId, size_t bidCap);
+size_t hm_websheet_poll_request(uint64_t handle, char *outJson, size_t capacity);
+bool hm_websheet_post_result(uint64_t handle, uint64_t requestId, bool cancelled, const char *callbackUrl);
+size_t hm_photopicker_poll_request(uint64_t handle, char *outJson, size_t capacity);
+bool hm_photopicker_post_result(uint64_t handle, uint64_t requestId, bool cancelled, const char *pathsJson);
+uint64_t hm_permission_request(uint64_t handle, const char *permissionKey);
+size_t hm_permission_poll(uint64_t handle, char *outJson, size_t capacity);
+bool hm_permission_post_result(uint64_t handle, uint64_t requestId, bool granted, int32_t status);
+int32_t hm_permission_get_cached_status(uint64_t handle, const char *permissionKey);
+bool hm_pasteboard_set_text(const char *text, bool fromHost);
+size_t hm_pasteboard_get_text(char *outBuf, size_t capacity, uint64_t *outGuestSeq);
 size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capacity);
 bool hm_urlsession_post_response(
     uint64_t handle, uint64_t requestId, int32_t statusCode, const char *headersJson,
@@ -1188,12 +1198,151 @@ napi_value GuestShareResult(napi_env env, napi_callback_info info) {
 napi_value GuestOpenUrl(napi_env env, napi_callback_info info) {
     size_t argc = 2; napi_value args[2], result; uint64_t handle = 0; std::string url;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (argc != 2 || !ReadGuestHandle(env, args[0], handle) || !ReadString(env, args[1], url)) {
+    if (argc != 2 || !ReadGuestHandleOrZero(env, args[0], handle) || !ReadString(env, args[1], url)) {
         napi_throw_type_error(env, nullptr, "Expected handle, url");
         return nullptr;
     }
     napi_get_boolean(env, hm_share_post_open_url(handle, url.c_str()), &result);
     return result;
+}
+napi_value GuestWebSheetPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandleOrZero(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    char buf[4096] {};
+    hm_websheet_poll_request(handle, buf, sizeof(buf));
+    return Text(env, buf);
+}
+napi_value GuestWebSheetResult(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value args[4], result; uint64_t handle = 0;
+    int64_t reqId = 0; bool cancelled = true; std::string callbackUrl;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 3 || !ReadGuestHandleOrZero(env, args[0], handle) ||
+        napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
+        napi_get_value_bool(env, args[2], &cancelled) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected handle, requestId, cancelled[, callbackUrl]");
+        return nullptr;
+    }
+    if (argc >= 4) {
+        (void)ReadString(env, args[3], callbackUrl);
+    }
+    napi_get_boolean(
+        env,
+        hm_websheet_post_result(handle, static_cast<uint64_t>(reqId), cancelled, callbackUrl.c_str()),
+        &result);
+    return result;
+}
+napi_value GuestPhotoPickerPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandleOrZero(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    char buf[2048] {};
+    hm_photopicker_poll_request(handle, buf, sizeof(buf));
+    return Text(env, buf);
+}
+napi_value GuestPhotoPickerResult(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value args[4], result; uint64_t handle = 0;
+    int64_t reqId = 0; bool cancelled = true; std::string pathsJson;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 4 || !ReadGuestHandleOrZero(env, args[0], handle) ||
+        napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
+        napi_get_value_bool(env, args[2], &cancelled) != napi_ok ||
+        !ReadString(env, args[3], pathsJson, 65536)) {
+        napi_throw_type_error(env, nullptr, "Expected handle, requestId, cancelled, pathsJson");
+        return nullptr;
+    }
+    napi_get_boolean(
+        env,
+        hm_photopicker_post_result(handle, static_cast<uint64_t>(reqId), cancelled, pathsJson.c_str()),
+        &result);
+    return result;
+}
+napi_value GuestPermissionRequest(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value args[2], result; uint64_t handle = 0; std::string permKey;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 2 || !ReadGuestHandleOrZero(env, args[0], handle) || !ReadString(env, args[1], permKey)) {
+        napi_throw_type_error(env, nullptr, "Expected handle, permissionKey");
+        return nullptr;
+    }
+    const uint64_t reqId = hm_permission_request(handle, permKey.c_str());
+    napi_create_double(env, static_cast<double>(reqId), &result);
+    return result;
+}
+napi_value GuestPermissionPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandleOrZero(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    char buf[1024] {};
+    hm_permission_poll(handle, buf, sizeof(buf));
+    return Text(env, buf);
+}
+napi_value GuestPermissionResult(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value args[4], result; uint64_t handle = 0;
+    int64_t reqId = 0; bool granted = false; int32_t status = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 3 || !ReadGuestHandleOrZero(env, args[0], handle) ||
+        napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
+        napi_get_value_bool(env, args[2], &granted) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected handle, requestId, granted[, status]");
+        return nullptr;
+    }
+    status = granted ? 1 : 0;
+    if (argc >= 4) {
+        (void)napi_get_value_int32(env, args[3], &status);
+    }
+    napi_get_boolean(
+        env,
+        hm_permission_post_result(handle, static_cast<uint64_t>(reqId), granted, status),
+        &result);
+    return result;
+}
+napi_value GuestPermissionStatus(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value args[2], result; uint64_t handle = 0; std::string permKey;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 2 || !ReadGuestHandleOrZero(env, args[0], handle) || !ReadString(env, args[1], permKey)) {
+        napi_throw_type_error(env, nullptr, "Expected handle, permissionKey");
+        return nullptr;
+    }
+    napi_create_int32(env, hm_permission_get_cached_status(handle, permKey.c_str()), &result);
+    return result;
+}
+napi_value GuestPasteboardSetText(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1], result; std::string text;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadString(env, args[0], text, 1024 * 1024)) {
+        napi_throw_type_error(env, nullptr, "Expected clipboard UTF-8 string");
+        return nullptr;
+    }
+    napi_get_boolean(env, hm_pasteboard_set_text(text.c_str(), true), &result);
+    return result;
+}
+napi_value GuestPasteboardGetText(napi_env env, napi_callback_info) {
+    const size_t len = hm_pasteboard_get_text(nullptr, 0, nullptr);
+    std::string out(len + 1, '\0');
+    const size_t copied = hm_pasteboard_get_text(out.data(), out.size(), nullptr);
+    out.resize(copied);
+    return Text(env, out);
+}
+napi_value GuestPasteboardGetState(napi_env env, napi_callback_info) {
+    uint64_t guestSeq = 0;
+    const size_t len = hm_pasteboard_get_text(nullptr, 0, &guestSeq);
+    std::string out(len + 1, '\0');
+    const size_t copied = hm_pasteboard_get_text(out.data(), out.size(), &guestSeq);
+    out.resize(copied);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    SetText(env, obj, "text", out);
+    SetCount(env, obj, "guestSeq", guestSeq);
+    return obj;
 }
 napi_value GuestHttpPoll(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
@@ -2020,6 +2169,17 @@ napi_value Init(napi_env env, napi_value exports)
         {"pollGuestSessionOutboundRoute",nullptr,GuestPollOutboundRoute,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionShareResult",nullptr,GuestShareResult,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionOpenUrl",nullptr,GuestOpenUrl,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionWebSheet",nullptr,GuestWebSheetPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionWebSheetResult",nullptr,GuestWebSheetResult,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionPhotoPicker",nullptr,GuestPhotoPickerPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionPhotoPickerResult",nullptr,GuestPhotoPickerResult,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"requestGuestSessionPermission",nullptr,GuestPermissionRequest,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionPermission",nullptr,GuestPermissionPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionPermissionResult",nullptr,GuestPermissionResult,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestSessionPermissionStatus",nullptr,GuestPermissionStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setGuestPasteboardText",nullptr,GuestPasteboardSetText,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestPasteboardText",nullptr,GuestPasteboardGetText,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestPasteboardState",nullptr,GuestPasteboardGetState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"pollGuestSessionHttpRequests",nullptr,GuestHttpPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionHttpResponse",nullptr,GuestHttpResponse,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"attachGuestGlesSurface",nullptr,GuestGlesSurfaceAttach,nullptr,nullptr,nullptr,napi_default,nullptr},

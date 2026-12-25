@@ -568,186 +568,6 @@ static int CameraStreamKindForPath(std::string_view path)
     return 0;
 }
 
-uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor)
-{
-    if (!std::strcmp(guest, "/dev/harmonios-hci-in") || !std::strcmp(guest, "/dev/harmonios-hci-out")) {
-        const bool isCommands = !std::strcmp(guest, "/dev/harmonios-hci-in");
-        const int fd = hm_bt_hci_open_endpoint(isCommands, flags);
-        if (fd < 0) return DarwinError(errno ? errno : ENXIO);
-        *descriptor = fd;
-        return 0;
-    }
-    if (!std::strncmp(guest, "/dev/", 5) &&
-            (std::strstr(guest, "bt") || std::strstr(guest, "hci") || std::strstr(guest, "uart") || std::strstr(guest, "cu.") || std::strstr(guest, "tty"))) {
-        char msg[192];
-        std::snprintf(msg, sizeof(msg), "[BT_DEV] open attempt path=%.140s flags=0x%x", guest, flags);
-        hm_hw_log_str(msg);
-    }
-    if (std::strstr(guest, "SystemConfiguration") || std::strstr(guest, "syscfg") || std::strstr(guest, "bluetooth") || std::strstr(guest, "MobileBluetooth") || std::strstr(guest, "com.apple.wifi")) {
-        static std::atomic<int> sLogCnt{0};
-        if (sLogCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg), "[GF_RADIO] open path=%.200s flags=0x%x", guest, flags);
-            hm_hw_log_str(msg);
-        }
-    }
-    if (!std::strcmp(guest, "/dev/urandom") || !std::strcmp(guest, "/dev/random") || !std::strcmp(guest, "/dev/null")) {
-        const char *dev = !std::strcmp(guest, "/dev/null") ? "/dev/null" : "/dev/urandom";
-        const int fd = open(dev, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return DarwinError(errno);
-        *descriptor = fd;
-        return 0;
-    }
-    if (const char *relative = DataRelative(image, guest)) {
-        return OpenBelow(image->dataRoot.c_str(), relative, flags | O_NONBLOCK, descriptor);
-    }
-    if (!image || !image->executable || !image->sysroot || guest[0] != '/') return 2;
-    if (!image->dataRoot.empty()) {
-        constexpr std::string_view kFfPrefix = "/System/Library/FeatureFlags";
-        constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
-        constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
-        constexpr std::string_view kMetalFwPrefix = "/System/Library/Frameworks/Metal.framework";
-        constexpr std::string_view kAppSupportPrefix = "/System/Library/PrivateFrameworks/AppSupport.framework";
-        const std::string_view gv(guest);
-        if (gv == "/etc" || gv == "/etc/" || gv == "/private/etc" || gv == "/private/etc/" ||
-                gv == "/etc/passwd" || gv == "/private/etc/passwd" ||
-                gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd" ||
-                gv == "/etc/group" || gv == "/private/etc/group") {
-            EnsureSyntheticSystemResources(image);
-            const std::string etcDir = image->dataRoot + "/.hm_sys/etc";
-            (void)mkdir(etcDir.c_str(), 0755);
-            WriteSyntheticFileIfChanged(etcDir + "/passwd",
-                "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
-                "mobile:*:501:501:Mobile User:/var/mobile:/bin/sh\n"
-                "mobile:*:2000:2000:Mobile User:/var/mobile:/bin/sh\n"
-                "nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false\n");
-            WriteSyntheticFileIfChanged(etcDir + "/master.passwd",
-                "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
-                "mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n"
-                "mobile:*:2000:2000::0:0:Mobile User:/var/mobile:/bin/sh\n"
-                "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n");
-            WriteSyntheticFileIfChanged(etcDir + "/group",
-                "wheel:*:0:root\n"
-                "staff:*:20:root,mobile\n"
-                "mobile:*:501:mobile\n"
-                "mobile:*:2000:mobile\n"
-                "nobody:*:-2:\n");
-            if (gv == "/etc/passwd" || gv == "/private/etc/passwd") {
-                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/passwd", flags, descriptor);
-            }
-            if (gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd") {
-                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/master.passwd", flags, descriptor);
-            }
-            if (gv == "/etc/group" || gv == "/private/etc/group") {
-                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/group", flags, descriptor);
-            }
-            return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc", flags, descriptor);
-        }
-        if (gv == "/var" || gv == "/var/" || gv == "/private" || gv == "/private/" ||
-                gv == "/private/var" || gv == "/private/var/") {
-            EnsureSyntheticSystemResources(image);
-            const std::string stub = image->dataRoot + "/.hm_sys/var_stub";
-            (void)mkdir(stub.c_str(), 0755);
-            return OpenBelow(image->dataRoot.c_str(), ".hm_sys/var_stub", flags, descriptor);
-        }
-        if (gv == "/usr/share/locale" || gv == "/usr/share/locale/" ||
-                gv.rfind("/usr/share/locale/", 0) == 0) {
-            EnsureSyntheticSystemResources(image);
-            const std::string locDir = image->dataRoot + "/.hm_sys/locale_stub";
-            (void)mkdir(locDir.c_str(), 0755);
-            for (const char *loc : {"C", "POSIX", "UTF-8", "en_US.UTF-8", "zh_CN.UTF-8"}) {
-                const std::string sub = locDir + "/" + loc;
-                (void)mkdir(sub.c_str(), 0755);
-            }
-            std::string_view suffix = (gv.size() > 17) ? gv.substr(17) : std::string_view();
-            while (!suffix.empty() && suffix.back() == '/') suffix.remove_suffix(1);
-            const std::string rel = ".hm_sys/locale_stub" + std::string(suffix);
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-        if (gv == kFfPrefix || (gv.size() > kFfPrefix.size() && gv.substr(0, kFfPrefix.size()) == kFfPrefix && gv[kFfPrefix.size()] == '/')) {
-            EnsureSyntheticSystemResources(image);
-            const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kFfPrefix.size()));
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-        if (gv == kPrefFfPrefix || (gv.size() > kPrefFfPrefix.size() && gv.substr(0, kPrefFfPrefix.size()) == kPrefFfPrefix && gv[kPrefFfPrefix.size()] == '/')) {
-            EnsureSyntheticSystemResources(image);
-            const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kPrefFfPrefix.size()));
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-        if (gv == kCmPrefix || (gv.size() > kCmPrefix.size() && gv.substr(0, kCmPrefix.size()) == kCmPrefix && gv[kCmPrefix.size()] == '/')) {
-            EnsureSyntheticSystemResources(image);
-            const std::string rel = ".hm_sys/CoreMaterial.framework" + std::string(gv.substr(kCmPrefix.size()));
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-        if (gv == kMetalFwPrefix || (gv.size() > kMetalFwPrefix.size() && gv.substr(0, kMetalFwPrefix.size()) == kMetalFwPrefix && gv[kMetalFwPrefix.size()] == '/')) {
-            EnsureSyntheticSystemResources(image);
-            const std::string rel = ".hm_sys/Metal.framework" + std::string(gv.substr(kMetalFwPrefix.size()));
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-        if (!image->fullSimulatorRoot &&
-                (gv == kAppSupportPrefix || (gv.size() > kAppSupportPrefix.size() && gv.substr(0, kAppSupportPrefix.size()) == kAppSupportPrefix && gv[kAppSupportPrefix.size()] == '/'))) {
-            EnsureSyntheticSystemResources(image);
-            const std::string asDir = image->dataRoot + "/.hm_sys/AppSupport.framework";
-            (void)mkdir(asDir.c_str(), 0755);
-            const std::string dbPath = asDir + "/CityInfo.db";
-            struct stat st {};
-            if (stat(dbPath.c_str(), &st) != 0 || static_cast<size_t>(st.st_size) != hm::sysdata::kCityInfoDbSize) {
-                const int wfd = open(dbPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                if (wfd >= 0) {
-                    const uint8_t *ptr = hm::sysdata::kCityInfoDb;
-                    size_t rem = hm::sysdata::kCityInfoDbSize;
-                    while (rem > 0) {
-                        const ssize_t n = write(wfd, ptr, rem);
-                        if (n <= 0) break;
-                        ptr += n;
-                        rem -= static_cast<size_t>(n);
-                    }
-                    close(wfd);
-                }
-            }
-            WriteSyntheticFileIfChanged(asDir + "/Info.plist",
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                "<plist version=\"1.0\"><dict>"
-                "<key>CFBundleIdentifier</key><string>com.apple.AppSupport</string>"
-                "<key>CFBundleName</key><string>AppSupport</string>"
-                "</dict></plist>\n");
-            const std::string rel = ".hm_sys/AppSupport.framework" + std::string(gv.substr(kAppSupportPrefix.size()));
-            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
-        }
-    }
-    if (!std::strcmp(guest, image->executable)) {
-        const int fd = open(guest, flags);
-        if (fd < 0) return DarwinError(errno);
-        *descriptor = fd;
-        return 0;
-    }
-
-    const char *slash = std::strrchr(image->executable, '/');
-    if (!slash) return 2;
-    const size_t bundleLength = static_cast<size_t>(slash - image->executable);
-    if (bundleLength && bundleLength < 1024 &&
-        !std::strncmp(guest, image->executable, bundleLength) &&
-        (guest[bundleLength] == '\0' || guest[bundleLength] == '/')) {
-        char bundle[1024] {};
-        std::memcpy(bundle, image->executable, bundleLength);
-        return OpenBelow(bundle, guest + bundleLength + (guest[bundleLength] == '/'),
-            flags, descriptor);
-    }
-    char bundleSysroot[1048] {};
-    if (bundleLength && bundleLength + 13 < sizeof(bundleSysroot)) {
-        std::memcpy(bundleSysroot, image->executable, bundleLength);
-        std::memcpy(bundleSysroot + bundleLength, "/.hm_sysroot", 13);
-        const uint32_t ovErr = OpenBelow(bundleSysroot, guest + 1, flags, descriptor);
-        if (ovErr == 0) return 0;
-    }
-    uint32_t err = OpenBelow(image->sysroot, guest + 1, flags, descriptor);
-    if (err == 2 && !std::strncmp(guest, "/usr/share/icu/", 15) && guest[15] != '\0') {
-        err = OpenBelow(image->sysroot, guest + 15, flags, descriptor);
-    }
-    return err;
-}
-
 void FillDarwinStat(const struct stat &info, uint8_t *output)
 {
     std::memset(output, 0, 144);
@@ -1354,6 +1174,314 @@ void FillDarwinStatSim(const struct stat &info, std::string_view canonicalGuest,
     Store<int64_t>(output, 104, static_cast<int64_t>(info.st_blocks));
     Store<int32_t>(output, 112, static_cast<int32_t>(info.st_blksize));
 }
+
+bool TryOpenSyntheticEtcOrVar(const HmCacheImage *image, std::string_view gv,
+    int flags, int *descriptor, uint32_t &outErr)
+{
+    if (!image || image->dataRoot.empty()) return false;
+    if (gv == "/etc" || gv == "/etc/" || gv == "/private/etc" || gv == "/private/etc/" ||
+            gv == "/etc/passwd" || gv == "/private/etc/passwd" ||
+            gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd" ||
+            gv == "/etc/group" || gv == "/private/etc/group") {
+        EnsureSyntheticSystemResources(image);
+        const std::string etcDir = image->dataRoot + "/.hm_sys/etc";
+        (void)mkdir(etcDir.c_str(), 0755);
+        WriteSyntheticFileIfChanged(etcDir + "/passwd",
+            "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+            "mobile:*:501:501:Mobile User:/var/mobile:/bin/sh\n"
+            "mobile:*:2000:2000:Mobile User:/var/mobile:/bin/sh\n"
+            "nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false\n");
+        WriteSyntheticFileIfChanged(etcDir + "/master.passwd",
+            "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+            "mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n"
+            "mobile:*:2000:2000::0:0:Mobile User:/var/mobile:/bin/sh\n"
+            "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n");
+        WriteSyntheticFileIfChanged(etcDir + "/group",
+            "wheel:*:0:root\n"
+            "staff:*:20:root,mobile\n"
+            "mobile:*:501:mobile\n"
+            "mobile:*:2000:mobile\n"
+            "nobody:*:-2:\n");
+        if (gv == "/etc/passwd" || gv == "/private/etc/passwd") {
+            outErr = OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/passwd", flags, descriptor);
+            return true;
+        }
+        if (gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd") {
+            outErr = OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/master.passwd", flags, descriptor);
+            return true;
+        }
+        if (gv == "/etc/group" || gv == "/private/etc/group") {
+            outErr = OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/group", flags, descriptor);
+            return true;
+        }
+        outErr = OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc", flags, descriptor);
+        return true;
+    }
+    if (gv == "/var" || gv == "/var/" || gv == "/private" || gv == "/private/" ||
+            gv == "/private/var" || gv == "/private/var/") {
+        EnsureSyntheticSystemResources(image);
+        const std::string stub = image->dataRoot + "/.hm_sys/var_stub";
+        (void)mkdir(stub.c_str(), 0755);
+        outErr = OpenBelow(image->dataRoot.c_str(), ".hm_sys/var_stub", flags, descriptor);
+        return true;
+    }
+    return false;
+}
+
+bool TryOpenSyntheticSysFallback(const HmCacheImage *image, std::string_view gv,
+    int flags, int *descriptor, uint32_t &outErr)
+{
+    if (!image || image->dataRoot.empty()) return false;
+    if (gv == "/usr/share/locale" || gv == "/usr/share/locale/" ||
+            gv.rfind("/usr/share/locale/", 0) == 0) {
+        EnsureSyntheticSystemResources(image);
+        const std::string locDir = image->dataRoot + "/.hm_sys/locale_stub";
+        (void)mkdir(locDir.c_str(), 0755);
+        for (const char *loc : {"C", "POSIX", "UTF-8", "en_US.UTF-8", "zh_CN.UTF-8"}) {
+            const std::string sub = locDir + "/" + loc;
+            (void)mkdir(sub.c_str(), 0755);
+        }
+        std::string_view suffix = (gv.size() > 17) ? gv.substr(17) : std::string_view();
+        while (!suffix.empty() && suffix.back() == '/') suffix.remove_suffix(1);
+        const std::string rel = ".hm_sys/locale_stub" + std::string(suffix);
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    constexpr std::string_view kFfPrefix = "/System/Library/FeatureFlags";
+    constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
+    constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
+    constexpr std::string_view kMetalFwPrefix = "/System/Library/Frameworks/Metal.framework";
+    constexpr std::string_view kAppSupportPrefix = "/System/Library/PrivateFrameworks/AppSupport.framework";
+    if (HasGuestPrefix(gv, kFfPrefix)) {
+        EnsureSyntheticSystemResources(image);
+        const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kFfPrefix.size()));
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    if (HasGuestPrefix(gv, kPrefFfPrefix)) {
+        EnsureSyntheticSystemResources(image);
+        const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kPrefFfPrefix.size()));
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    if (HasGuestPrefix(gv, kCmPrefix)) {
+        EnsureSyntheticSystemResources(image);
+        const std::string rel = ".hm_sys/CoreMaterial.framework" + std::string(gv.substr(kCmPrefix.size()));
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    if (HasGuestPrefix(gv, kMetalFwPrefix)) {
+        EnsureSyntheticSystemResources(image);
+        const std::string rel = ".hm_sys/Metal.framework" + std::string(gv.substr(kMetalFwPrefix.size()));
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    if (!image->fullSimulatorRoot && HasGuestPrefix(gv, kAppSupportPrefix)) {
+        EnsureSyntheticSystemResources(image);
+        const std::string asDir = image->dataRoot + "/.hm_sys/AppSupport.framework";
+        (void)mkdir(asDir.c_str(), 0755);
+        const std::string dbPath = asDir + "/CityInfo.db";
+        struct stat st {};
+        if (stat(dbPath.c_str(), &st) != 0 || static_cast<size_t>(st.st_size) != hm::sysdata::kCityInfoDbSize) {
+            const int wfd = open(dbPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (wfd >= 0) {
+                const uint8_t *ptr = hm::sysdata::kCityInfoDb;
+                size_t rem = hm::sysdata::kCityInfoDbSize;
+                while (rem > 0) {
+                    const ssize_t n = write(wfd, ptr, rem);
+                    if (n <= 0) break;
+                    ptr += n;
+                    rem -= static_cast<size_t>(n);
+                }
+                close(wfd);
+            }
+        }
+        WriteSyntheticFileIfChanged(asDir + "/Info.plist",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>"
+            "<key>CFBundleIdentifier</key><string>com.apple.AppSupport</string>"
+            "<key>CFBundleName</key><string>AppSupport</string>"
+            "</dict></plist>\n");
+        const std::string rel = ".hm_sys/AppSupport.framework" + std::string(gv.substr(kAppSupportPrefix.size()));
+        outErr = OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        return true;
+    }
+    return false;
+}
+
+uint32_t OpenSysrootReadOnly(const HmCacheImage *image, const char *guest,
+    int nativeFlags, uint32_t darwinFlags, int *descriptor)
+{
+    if (!image || !image->sysroot || !image->sysroot[0]) return 2;
+    const bool openSymlink = (darwinFlags & 0x00200000U) != 0;
+    const bool noFollow = openSymlink || (darwinFlags & (0x0100U | 0x20000000U)) != 0 ||
+        ((nativeFlags & O_NOFOLLOW) != 0);
+    SimResolvedPath resolved {};
+    if (const uint32_t rErr = ResolveSimPath(image, std::string_view(guest), !noFollow, resolved)) {
+        return rErr;
+    }
+    if (resolved.isVirtualSymlink && !openSymlink) {
+        return 62; // Darwin ELOOP for O_NOFOLLOW on virtual symlink
+    }
+    if (resolved.kind == SimResolvedPath::Kind::HostDevice ||
+        resolved.kind == SimResolvedPath::Kind::DiskNode) {
+        const int fd = open(resolved.hostPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return DarwinError(errno);
+        *descriptor = fd;
+        return 0;
+    }
+    if (const char *rel = DataRelative(image, resolved.canonicalGuest.c_str())) {
+        return OpenBelow(image->dataRoot.c_str(), rel, nativeFlags | O_NONBLOCK, descriptor);
+    }
+
+    const bool hasPack = hm_rootfs_pack_ensure_mounted(image->sysroot);
+    if (hasPack) {
+        bool hostExists = resolved.hostExists;
+        bool hostIsDir = resolved.hostIsDir;
+        if (!resolved.hostStatKnown) {
+            struct stat hst {};
+            hostExists = (openSymlink
+                ? lstat(resolved.hostPath.c_str(), &hst)
+                : stat(resolved.hostPath.c_str(), &hst)) == 0;
+            hostIsDir = hostExists && S_ISDIR(hst.st_mode);
+        }
+        uint32_t packFlags = darwinFlags & (0x00100000U | 0x0100U | 0x20000000U | 0x00200000U);
+        if (nativeFlags & O_DIRECTORY) packFlags |= 0x00100000U;
+        if (!openSymlink && hostExists && hostIsDir) {
+            int32_t packFd = -1;
+            if (hm_rootfs_pack_open(
+                    image->sysroot, resolved.canonicalGuest, packFlags,
+                    resolved.hostPath.c_str(), &packFd) == 0) {
+                *descriptor = packFd;
+                return 0;
+            }
+        } else if (!hostExists) {
+            int32_t packFd = -1;
+            if (hm_rootfs_pack_open(
+                    image->sysroot, resolved.canonicalGuest, packFlags, nullptr, &packFd) == 0) {
+                *descriptor = packFd;
+                return 0;
+            }
+        }
+    }
+
+    int hostOpenFlags = nativeFlags;
+    if (openSymlink) {
+#if defined(O_PATH)
+        hostOpenFlags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
+#else
+        hostOpenFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+#endif
+    } else if (!noFollow) {
+        hostOpenFlags &= ~O_NOFOLLOW;
+    }
+    const int fd = open(resolved.hostPath.c_str(), hostOpenFlags);
+    if (fd >= 0) {
+        *descriptor = fd;
+        return 0;
+    }
+    const int err = errno;
+    if (err == ELOOP && (darwinFlags & 0x0100U)) return 62U;
+    return DarwinError(err);
+}
+
+uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor,
+    uint32_t darwinFlags = 0)
+{
+    if (const int camKind = CameraStreamKindForPath(guest); camKind != 0) {
+        const int fd = (camKind == 8)
+            ? hm_camera_open_encoder(flags)
+            : hm_camera_open_stream(camKind, flags);
+        if (fd < 0) return DarwinError(errno ? errno : ENODEV);
+        *descriptor = fd;
+        return 0;
+    }
+    if (!std::strcmp(guest, "/dev/harmonios-hci-in") || !std::strcmp(guest, "/dev/harmonios-hci-out")) {
+        const bool isCommands = !std::strcmp(guest, "/dev/harmonios-hci-in");
+        const int fd = hm_bt_hci_open_endpoint(isCommands, flags);
+        if (fd < 0) return DarwinError(errno ? errno : ENXIO);
+        *descriptor = fd;
+        return 0;
+    }
+    if (!std::strncmp(guest, "/dev/", 5) &&
+            (std::strstr(guest, "bt") || std::strstr(guest, "hci") || std::strstr(guest, "uart") || std::strstr(guest, "cu.") || std::strstr(guest, "tty"))) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "[BT_DEV] open attempt path=%.140s flags=0x%x", guest, flags);
+        hm_hw_log_str(msg);
+    }
+    if (std::strstr(guest, "SystemConfiguration") || std::strstr(guest, "syscfg") || std::strstr(guest, "bluetooth") || std::strstr(guest, "MobileBluetooth") || std::strstr(guest, "com.apple.wifi")) {
+        static std::atomic<int> sLogCnt{0};
+        if (sLogCnt.fetch_add(1, std::memory_order_relaxed) < 80) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[GF_RADIO] open path=%.200s flags=0x%x", guest, flags);
+            hm_hw_log_str(msg);
+        }
+    }
+    if (!std::strcmp(guest, "/dev/urandom") || !std::strcmp(guest, "/dev/random") || !std::strcmp(guest, "/dev/null")) {
+        const char *dev = !std::strcmp(guest, "/dev/null") ? "/dev/null" : "/dev/urandom";
+        const int fd = open(dev, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return DarwinError(errno);
+        *descriptor = fd;
+        return 0;
+    }
+    if (const char *relative = DataRelative(image, guest)) {
+        return OpenBelow(image->dataRoot.c_str(), relative, flags | O_NONBLOCK, descriptor);
+    }
+    if (!image || !image->executable || !image->sysroot || guest[0] != '/') return 2;
+
+    const std::string_view gv(guest);
+    uint32_t synthErr = 0;
+    if (TryOpenSyntheticEtcOrVar(image, gv, flags, descriptor, synthErr)) {
+        return synthErr;
+    }
+
+    if (!std::strcmp(guest, image->executable)) {
+        const int fd = open(guest, flags);
+        if (fd < 0) return DarwinError(errno);
+        *descriptor = fd;
+        return 0;
+    }
+
+    const char *slash = std::strrchr(image->executable, '/');
+    if (!slash) return 2;
+    const size_t bundleLength = static_cast<size_t>(slash - image->executable);
+    if (bundleLength && bundleLength < 1024 &&
+        !std::strncmp(guest, image->executable, bundleLength) &&
+        (guest[bundleLength] == '\0' || guest[bundleLength] == '/')) {
+        char bundle[1024] {};
+        std::memcpy(bundle, image->executable, bundleLength);
+        return OpenBelow(bundle, guest + bundleLength + (guest[bundleLength] == '/'),
+            flags, descriptor);
+    }
+    char bundleSysroot[1048] {};
+    if (bundleLength && bundleLength + 13 < sizeof(bundleSysroot)) {
+        std::memcpy(bundleSysroot, image->executable, bundleLength);
+        std::memcpy(bundleSysroot + bundleLength, "/.hm_sysroot", 13);
+        const uint32_t ovErr = OpenBelow(bundleSysroot, guest + 1, flags, descriptor);
+        if (ovErr == 0) return 0;
+    }
+
+    // Resolve real iOS sysroot & rootfs.erofs FIRST (matching fullSimulatorRoot),
+    // including HMSYMLINK1, HMHOSTLINK, and merged pack+host directories.
+    uint32_t err = OpenSysrootReadOnly(image, guest, flags, darwinFlags, descriptor);
+    if (err == 0) return 0;
+
+    if (err == 2 && !std::strncmp(guest, "/usr/share/icu/", 15) && guest[15] != '\0') {
+        err = OpenBelow(image->sysroot, guest + 15, flags, descriptor);
+        if (err == 0) return 0;
+    }
+
+    // ONLY fall back to .hm_sys synthetic stubs if the real path does NOT exist
+    // in image->sysroot / rootfs.erofs.
+    if (err == 2) {
+        uint32_t fbErr = 0;
+        if (TryOpenSyntheticSysFallback(image, gv, flags, descriptor, fbErr)) {
+            return fbErr;
+        }
+    }
+    return err;
+}
 }
 
 extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uint8_t *bytes, size_t length,
@@ -1528,7 +1656,9 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (!S_ISDIR(info.st_mode)) return 20;
     }
     if (const char *relative = DataRelative(image, path)) {
-        constexpr uint32_t commonFlags = 0x29528134U;
+        // Include Darwin O_EXEC (0x40000000) / O_SEARCH (O_EXEC | O_DIRECTORY = 0x40100000)
+        // used by CoreFoundation/CFPreferences when opening /var/mobile/Library/Preferences.
+        constexpr uint32_t commonFlags = 0x69528134U;
         constexpr uint32_t mutationFlags = 0x00000e0bU;
         if ((flags & ~(commonFlags | mutationFlags)) || (flags & 3) == 3) {
 #if defined(__OHOS__)
@@ -1545,7 +1675,9 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (flags & 0x0400) native |= O_TRUNC;
         if (flags & 0x0800) native |= O_EXCL;
         if (flags & 0x00100000) native |= O_DIRECTORY;
-        const uint32_t openErr = OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
+        mode_t createMode = static_cast<mode_t>(mode & 0700U);
+        if ((native & O_CREAT) && (createMode & 0600) == 0) createMode |= 0600;
+        const uint32_t openErr = OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, createMode);
         if (openErr == 13 && (flags & 0x0100U) == 0) {
             static thread_local int symlinkDepth = 0;
             if (symlinkDepth < 8) {
@@ -1575,20 +1707,33 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         }
         return openErr;
     }
-    // O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
-    // O_EVTONLY, O_NOCTTY, O_DSYNC and advisory lock flags are compatible with
-    // this read-only, confined mount.
-    if (flags & ~0x29528134U) {
+    // O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_SYMLINK, O_DIRECTORY, O_NOFOLLOW,
+    // O_NONBLOCK, O_EVTONLY, O_NOCTTY, O_DSYNC, O_EXEC/O_SEARCH and advisory lock flags are
+    // compatible with this read-only, confined mount.
+    if (flags & ~0x69728134U) {
 #if defined(__OHOS__)
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
             "[ro-open-reject] %{public}s flags=0x%{public}x", path, flags);
 #endif
         return 45;
     }
-    int nativeFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
-    if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
+    const bool openSymlink = (flags & 0x00200000U) != 0; // Darwin O_SYMLINK
+    const bool noFollow = openSymlink || (flags & (0x0100U | 0x20000000U)) != 0;
+    int nativeFlags = O_CLOEXEC;
+    if (openSymlink) {
+#if defined(O_PATH)
+        nativeFlags |= O_PATH | O_NOFOLLOW;
+#else
+        nativeFlags |= O_RDONLY | O_NOFOLLOW;
+#endif
+    } else {
+        nativeFlags |= O_RDONLY;
+        if (flags & 0x0004U) nativeFlags |= O_NONBLOCK;
+        if (noFollow) nativeFlags |= O_NOFOLLOW;
+        if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
+    }
     int fd = -1;
-    const uint32_t error = OpenConfined(image, path, nativeFlags, &fd);
+    const uint32_t error = OpenConfined(image, path, nativeFlags, &fd, flags);
     static std::atomic<uint32_t> sOpenAttemptLogs {0};
     if (sOpenAttemptLogs.load(std::memory_order_relaxed) < 64 &&
         sOpenAttemptLogs.fetch_add(1, std::memory_order_relaxed) < 64) {
@@ -1713,37 +1858,72 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
         FillDarwinStatSim(info, resolved.canonicalGuest, output);
         return 0;
     }
-    if (flags) return 22;
+    if (flags & ~1U) return 22;
+    const bool followFinal = (flags & 1U) == 0;
     struct stat info {};
     if (!bytes || length == 0) {
         if (parent < 0) return 9;
+        if (hm_rootfs_pack_is_fd(parent)) {
+            std::string packCanon;
+            if (const uint32_t pErr = hm_rootfs_pack_fstat(parent, info, packCanon)) {
+                return pErr;
+            }
+            FillDarwinStat(info, output);
+            return 0;
+        }
         return fstat(parent, &info) ? DarwinError(errno) : (FillDarwinStat(info, output), 0);
     }
     if (length >= 1024 || !image || !image->executable) return length >= 1024 ? 63 : 2;
     char guest[1024] {};
     std::memcpy(guest, bytes, length);
-    int descriptor = -1;
-#if defined(O_PATH)
-    const int statOpenFlags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
-#else
-    const int statOpenFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
-#endif
-    uint32_t error = OpenConfined(image, guest, statOpenFlags, &descriptor);
-    bool gotStat = false;
-    if (!error) {
-        const int result = fstat(descriptor, &info);
-        const int statError = errno;
-        close(descriptor);
-        descriptor = -1;
-        if (result) return DarwinError(statError);
-        if (S_ISLNK(info.st_mode)) {
-            error = 13;
-        } else {
-            gotStat = true;
-        }
+    const std::string_view gv(guest, length);
+
+    if (CameraStreamKindForPath(gv) != 0 ||
+            gv == "/dev/harmonios-hci-in" || gv == "/dev/harmonios-hci-out") {
+        std::memset(&info, 0, sizeof(info));
+        info.st_mode = static_cast<mode_t>(S_IFCHR | 0666);
+        info.st_nlink = 1;
+        info.st_blksize = 4096;
+        FillDarwinStat(info, output);
+        return 0;
     }
-    if (error == 13) {
-        if (const char *relative = DataRelative(image, guest)) {
+
+    auto statOpenedFd = [&](int fd, struct stat &stOut) -> uint32_t {
+        if (hm_rootfs_pack_is_fd(fd)) {
+            std::string packCanon;
+            const uint32_t pErr = hm_rootfs_pack_fstat(fd, stOut, packCanon);
+            hm_rootfs_pack_close(fd);
+            return pErr;
+        }
+        const int result = fstat(fd, &stOut);
+        const int statError = errno;
+        close(fd);
+        return result ? DarwinError(statError) : 0;
+    };
+
+#if defined(O_PATH)
+    const int statOpenFlags = O_PATH | O_CLOEXEC | (followFinal ? 0 : O_NOFOLLOW);
+#else
+    const int statOpenFlags = O_RDONLY | O_CLOEXEC | (followFinal ? 0 : O_NOFOLLOW);
+#endif
+
+    // 1. Confined writable data container (/var/mobile, /HarmoniosData, /var/jb).
+    if (const char *relative = DataRelative(image, guest)) {
+        int descriptor = -1;
+        uint32_t error = OpenBelow(image->dataRoot.c_str(), relative,
+            statOpenFlags | O_NOFOLLOW | O_NONBLOCK, &descriptor);
+        if (!error) {
+            error = statOpenedFd(descriptor, info);
+            if (!error) {
+                if (followFinal && S_ISLNK(info.st_mode)) {
+                    error = 13;
+                } else {
+                    FillDarwinStat(info, output);
+                    return 0;
+                }
+            }
+        }
+        if (error == 13 && followFinal) {
             static thread_local int statSymlinkDepth = 0;
             if (statSymlinkDepth < 8) {
                 std::string resolved;
@@ -1757,11 +1937,129 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
                 }
             }
         }
+        return error ? error : 13;
     }
 
-    if (error || !gotStat) return error ? error : 13;
-    FillDarwinStat(info, output);
-    return 0;
+    // 2. Standalone synthetic /etc & /var stubs.
+    {
+        int descriptor = -1;
+        uint32_t synthErr = 0;
+        if (TryOpenSyntheticEtcOrVar(image, gv, statOpenFlags, &descriptor, synthErr)) {
+            if (synthErr) return synthErr;
+            const uint32_t stErr = statOpenedFd(descriptor, info);
+            if (stErr) return stErr;
+            FillDarwinStat(info, output);
+            return 0;
+        }
+    }
+
+    // 3. Read-only app executable, app bundle prefix, and bundle .hm_sysroot overlay.
+    if (!std::strcmp(guest, image->executable)) {
+        const int rc = followFinal ? stat(guest, &info) : lstat(guest, &info);
+        if (rc != 0) return DarwinError(errno);
+        FillDarwinStat(info, output);
+        return 0;
+    }
+    const char *slash = std::strrchr(image->executable, '/');
+    const size_t bundleLength = slash ? static_cast<size_t>(slash - image->executable) : 0;
+    if (bundleLength && bundleLength < 1024 &&
+        !std::strncmp(guest, image->executable, bundleLength) &&
+        (guest[bundleLength] == '\0' || guest[bundleLength] == '/')) {
+        char bundle[1024] {};
+        std::memcpy(bundle, image->executable, bundleLength);
+        int descriptor = -1;
+        const uint32_t bErr = OpenBelow(bundle, guest + bundleLength + (guest[bundleLength] == '/'),
+            statOpenFlags, &descriptor);
+        if (bErr) return bErr;
+        const uint32_t stErr = statOpenedFd(descriptor, info);
+        if (stErr) return stErr;
+        FillDarwinStat(info, output);
+        return 0;
+    }
+    if (bundleLength && bundleLength + 13 < 1048 && guest[0] == '/') {
+        char bundleSysroot[1048] {};
+        std::memcpy(bundleSysroot, image->executable, bundleLength);
+        std::memcpy(bundleSysroot + bundleLength, "/.hm_sysroot", 13);
+        int descriptor = -1;
+        if (OpenBelow(bundleSysroot, guest + 1, statOpenFlags, &descriptor) == 0) {
+            if (statOpenedFd(descriptor, info) == 0) {
+                FillDarwinStat(info, output);
+                return 0;
+            }
+        }
+    }
+
+    // 4. Real iOS sysroot & rootfs.erofs via ResolveSimPath + hm_rootfs_pack_stat
+    //    (matching fullSimulatorRoot, including HMSYMLINK1, HMHOSTLINK, and lstat).
+    uint32_t sysErr = 2;
+    if (image->sysroot && image->sysroot[0]) {
+        SimResolvedPath resolved {};
+        sysErr = ResolveSimPath(image, gv, followFinal, resolved);
+        if (sysErr == 0) {
+            if (resolved.kind == SimResolvedPath::Kind::DiskNode) {
+                std::memset(&info, 0, sizeof(info));
+                if (resolved.hostPath != "/dev/null") {
+                    (void)stat(resolved.hostPath.c_str(), &info);
+                }
+                info.st_mode = static_cast<mode_t>((resolved.diskIsRaw ? S_IFCHR : S_IFBLK) | 0660);
+                info.st_nlink = 1;
+                info.st_rdev = resolved.diskRdev;
+                info.st_blksize = 4096;
+                FillDarwinStat(info, output);
+                return 0;
+            }
+            if (resolved.kind == SimResolvedPath::Kind::Normal &&
+                DataRelative(image, resolved.canonicalGuest.c_str())) {
+                return hm_guest_file_stat(
+                    context, -1,
+                    reinterpret_cast<const uint8_t *>(resolved.canonicalGuest.data()),
+                    resolved.canonicalGuest.size(), flags, output, outputSize);
+            }
+            const int rc = followFinal
+                ? stat(resolved.hostPath.c_str(), &info)
+                : lstat(resolved.hostPath.c_str(), &info);
+            if (rc == 0) {
+                if (!followFinal && resolved.isVirtualSymlink) {
+                    info.st_mode = static_cast<mode_t>(S_IFLNK | 0777);
+                    info.st_size = static_cast<off_t>(resolved.virtualSymlinkTarget.size());
+                }
+                FillDarwinStat(info, output);
+                return 0;
+            }
+            const int hostErr = errno;
+            if (hostErr == ENOENT && hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                std::string packCanon;
+                if (hm_rootfs_pack_stat(image->sysroot, resolved.canonicalGuest, followFinal, info, packCanon) == 0) {
+                    FillDarwinStat(info, output);
+                    return 0;
+                }
+            }
+            sysErr = DarwinError(hostErr);
+        }
+        if (sysErr == 2 && !std::strncmp(guest, "/usr/share/icu/", 15) && guest[15] != '\0') {
+            int descriptor = -1;
+            if (OpenBelow(image->sysroot, guest + 15, statOpenFlags, &descriptor) == 0 &&
+                statOpenedFd(descriptor, info) == 0) {
+                FillDarwinStat(info, output);
+                return 0;
+            }
+        }
+    }
+
+    // 5. Fallback to .hm_sys synthetic stubs ONLY when absent from sysroot / rootfs.erofs.
+    if (sysErr == 2) {
+        int descriptor = -1;
+        uint32_t fbErr = 0;
+        if (TryOpenSyntheticSysFallback(image, gv, statOpenFlags, &descriptor, fbErr)) {
+            if (fbErr) return fbErr;
+            const uint32_t stErr = statOpenedFd(descriptor, info);
+            if (stErr) return stErr;
+            FillDarwinStat(info, output);
+            return 0;
+        }
+    }
+
+    return sysErr ? sysErr : 2;
 }
 
 extern "C" uint32_t hm_guest_file_read(const void *, int32_t descriptor,
@@ -1921,7 +2219,9 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
     if (const auto error = OpenDataParent(*image, sourceRelative, sourceParent, sourceLeaf)) return error;
     uint32_t result = 22;
     if (operation == 136) {
-        result = mkdirat(sourceParent, sourceLeaf.c_str(), argument & 0700) ? DarwinError(errno) : 0;
+        mode_t m = static_cast<mode_t>(argument & 0700U);
+        if ((m & 0700) == 0) m |= 0700;
+        result = mkdirat(sourceParent, sourceLeaf.c_str(), m) ? DarwinError(errno) : 0;
     } else if (operation == 57 && toSize) {
         const std::string target(reinterpret_cast<const char *>(to), toSize);
         result = symlinkat(target.c_str(), sourceParent, sourceLeaf.c_str()) ? DarwinError(errno) : 0;
@@ -2000,7 +2300,7 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
         // Directory removal (rmdir) or rename can relocate cached parent dirs.
         GetParentDirCache().InvalidateAll();
     }
-    if (result) {
+    if (result && !(operation == 136 && result == 17)) {
 #if defined(__OHOS__)
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
             "[data-mutate-err] op=%{public}u from=%{public}s arg=0x%{public}x -> err=%{public}u",
@@ -2049,7 +2349,53 @@ extern "C" uint32_t hm_guest_file_readlink(const void *context, const uint8_t *p
         return 0;
     }
     const char *relative = DataRelative(image, guest.c_str());
-    if (!relative) return 22; // EINVAL (not a symlink)
+    if (!relative) {
+        if (image && image->executable) {
+            const char *slash = std::strrchr(image->executable, '/');
+            const size_t bundleLength = slash ? static_cast<size_t>(slash - image->executable) : 0;
+            if (bundleLength && bundleLength < 1024 &&
+                !std::strncmp(guest.c_str(), image->executable, bundleLength) &&
+                (guest[bundleLength] == '\0' || guest[bundleLength] == '/') &&
+                guest.find("/..") == std::string::npos) {
+                const ssize_t n = readlink(guest.c_str(), reinterpret_cast<char *>(output), capacity);
+                if (n < 0) return DarwinError(errno);
+                *count = static_cast<size_t>(n);
+                return 0;
+            }
+        }
+        if (image && image->sysroot && image->sysroot[0]) {
+            SimResolvedPath resolved {};
+            if (const uint32_t rErr = ResolveSimPath(image, guest, false, resolved)) return rErr;
+            if (resolved.kind != SimResolvedPath::Kind::Normal) return 22;
+            if (resolved.isVirtualSymlink) {
+                const size_t copyLen = std::min(capacity, resolved.virtualSymlinkTarget.size());
+                if (copyLen > 0) {
+                    std::memcpy(output, resolved.virtualSymlinkTarget.data(), copyLen);
+                }
+                *count = copyLen;
+                return 0;
+            }
+            const ssize_t n = readlink(resolved.hostPath.c_str(), reinterpret_cast<char *>(output), capacity);
+            if (n < 0) {
+                const int rlErr = errno;
+                if (rlErr == ENOENT && hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                    std::string target;
+                    const uint32_t pErr = hm_rootfs_pack_readlink(image->sysroot, resolved.canonicalGuest, target);
+                    if (pErr == 0) {
+                        const size_t copyLen = std::min(capacity, target.size());
+                        if (copyLen > 0) std::memcpy(output, target.data(), copyLen);
+                        *count = copyLen;
+                        return 0;
+                    }
+                    return pErr;
+                }
+                return DarwinError(rlErr);
+            }
+            *count = static_cast<size_t>(n);
+            return 0;
+        }
+        return 22; // EINVAL (not a symlink)
+    }
     int parent = -1;
     std::string leaf;
     if (const auto error = OpenDataParent(*image, relative, parent, leaf)) return error;
@@ -2117,7 +2463,7 @@ extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descrip
         return hm_rootfs_pack_readdir(descriptor, output, size, count, position);
     }
     const auto *image = static_cast<const HmCacheImage *>(context);
-    const bool isSim = image && image->fullSimulatorRoot;
+    const bool isSim = image && (image->fullSimulatorRoot || (image->sysroot && image->sysroot[0]));
     (void)isSim;
     if (!count || !position || (!output && size)) return 14;
     if (size < 32) return 22;
@@ -2226,23 +2572,97 @@ extern "C" uint32_t hm_guest_xattr(const void *context, uint32_t op, int32_t des
 
     std::string hostPath;
     if (isPathOp) {
-        if (!image || !image->fullSimulatorRoot) {
-            return (op == 2) ? 0 : 93; // ENOATTR on get/remove, ok on set outside sim
+        if (!image) {
+            return (op == 2) ? 0 : 93;
         }
-        SimResolvedPath resolved {};
         const bool followSymlinks = (options & 1U) == 0;
-        if (const uint32_t rErr = ResolveSimPath(
-                image,
-                std::string_view(reinterpret_cast<const char *>(path), pathSize),
-                followSymlinks,
-                resolved)) {
-            return rErr;
+        const std::string_view guestSv(reinterpret_cast<const char *>(path), pathSize);
+        if (image->fullSimulatorRoot) {
+            SimResolvedPath resolved {};
+            if (const uint32_t rErr = ResolveSimPath(image, guestSv, followSymlinks, resolved)) {
+                return rErr;
+            }
+            if ((op == 2 || op == 4) && resolved.kind == SimResolvedPath::Kind::Normal &&
+                IsSimReadOnlyGuestPath(resolved.canonicalGuest)) {
+                return 30; // EROFS
+            }
+            if (op == 0 && resolved.kind == SimResolvedPath::Kind::Normal) {
+                struct stat st {};
+                const int rc = followSymlinks
+                    ? stat(resolved.hostPath.c_str(), &st)
+                    : lstat(resolved.hostPath.c_str(), &st);
+                if (rc != 0 && errno == ENOENT && image->sysroot &&
+                    hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                    std::string packCanon;
+                    if (hm_rootfs_pack_stat(image->sysroot, resolved.canonicalGuest, followSymlinks, st, packCanon) == 0) {
+                        return 93; // Darwin ENOATTR (pack has no user xattrs)
+                    }
+                    return 2; // ENOENT
+                }
+            }
+            hostPath = std::move(resolved.hostPath);
+        } else {
+            const std::string guestStr(guestSv);
+            if (const char *relative = DataRelative(image, guestStr.c_str())) {
+                // Confined writable app data path.
+                std::deque<std::string> segs;
+                PushPathSegments(relative, segs, false);
+                std::vector<std::string> norm;
+                for (auto &seg : segs) {
+                    if (seg.empty() || seg == ".") continue;
+                    if (seg == "..") {
+                        if (norm.empty()) return 13;
+                        norm.pop_back();
+                    } else {
+                        norm.push_back(std::move(seg));
+                    }
+                }
+                hostPath = image->dataRoot;
+                for (const auto &s : norm) {
+                    hostPath.push_back('/');
+                    hostPath.append(s);
+                }
+            } else if (op != 0) {
+                return (op == 2) ? 0 : 93; // ENOATTR on remove, ok on set outside dataRoot
+            } else {
+                // Read-only getxattr in standalone: check app bundle first, then sysroot + rootfs.erofs.
+                bool resolvedBundle = false;
+                if (image->executable) {
+                    const char *slash = std::strrchr(image->executable, '/');
+                    const size_t bundleLength = slash ? static_cast<size_t>(slash - image->executable) : 0;
+                    if (bundleLength && bundleLength < 1024 &&
+                        !std::strncmp(guestStr.c_str(), image->executable, bundleLength) &&
+                        (guestStr[bundleLength] == '\0' || guestStr[bundleLength] == '/') &&
+                        guestStr.find("/..") == std::string::npos) {
+                        hostPath = guestStr;
+                        resolvedBundle = true;
+                    }
+                }
+                if (!resolvedBundle) {
+                    if (!image->sysroot || !image->sysroot[0]) return 93;
+                    SimResolvedPath resolved {};
+                    if (const uint32_t rErr = ResolveSimPath(image, guestSv, followSymlinks, resolved)) {
+                        return rErr;
+                    }
+                    if (resolved.kind != SimResolvedPath::Kind::Normal) return 93;
+                    struct stat st {};
+                    const int rc = followSymlinks
+                        ? stat(resolved.hostPath.c_str(), &st)
+                        : lstat(resolved.hostPath.c_str(), &st);
+                    if (rc != 0) {
+                        const int hostErr = errno;
+                        if (hostErr == ENOENT && hm_rootfs_pack_ensure_mounted(image->sysroot)) {
+                            std::string packCanon;
+                            if (hm_rootfs_pack_stat(image->sysroot, resolved.canonicalGuest, followSymlinks, st, packCanon) == 0) {
+                                return 93; // Darwin ENOATTR
+                            }
+                        }
+                        return DarwinError(hostErr);
+                    }
+                    hostPath = std::move(resolved.hostPath);
+                }
+            }
         }
-        if ((op == 2 || op == 4) && resolved.kind == SimResolvedPath::Kind::Normal &&
-            IsSimReadOnlyGuestPath(resolved.canonicalGuest)) {
-            return 30; // EROFS
-        }
-        hostPath = std::move(resolved.hostPath);
     }
 
     char attrName[256];

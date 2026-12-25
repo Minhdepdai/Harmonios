@@ -1,17 +1,38 @@
 //! Disabled EVFILT_WORKLOOP sync knotes: real waits and preposted wakeups.
 //! Ownership/QoS inheritance is separate from this wait transport.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 type Hook = Option<unsafe extern "C" fn()>;
 type Key = (u64, u64); // dynamic workloop ID, userspace waiter ident
 
-#[derive(Default)]
-pub(super) struct State(Mutex<HashMap<Key, Arc<Waiter>>>);
-
+const SHARDS: usize = 16;
 const MAX_SYNC_WAITERS: usize = 4096;
+
+pub(super) struct State {
+    shards: [Mutex<HashMap<Key, Arc<Waiter>>>; SHARDS],
+    count: AtomicUsize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[inline]
+fn shard_index(key: Key) -> usize {
+    let h = key
+        .0
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h >> 52) as usize) & (SHARDS - 1)
+}
 
 #[derive(Default)]
 struct Status {
@@ -27,7 +48,7 @@ pub(super) struct Waiter {
 
 impl State {
     pub(super) fn len(&self) -> usize {
-        self.0.try_lock().map(|g| g.len()).unwrap_or(0)
+        self.count.load(Ordering::Relaxed)
     }
 
     pub(super) fn change(
@@ -44,38 +65,49 @@ impl State {
         if key.0 == 0 || key.0 == key.1 || !matches!(command, 4 | 8) {
             return Err(22);
         }
-        let mut notes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if flags & DELETE != 0 {
-            let Some(note) = notes.remove(&key) else {
-                return Err(2);
-            };
-            note.status.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
-            note.condition.notify_all();
-            return Ok(None);
-        }
-        if flags & ENABLE != 0 {
-            return Err(22);
-        }
-        let note = if let Some(note) = notes.get(&key) {
-            Arc::clone(note)
-        } else {
-            if flags & ADD == 0 {
-                return Err(2);
+        let shard = &self.shards[shard_index(key)];
+        let note = {
+            let mut notes = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if flags & DELETE != 0 {
+                let Some(note) = notes.remove(&key) else {
+                    return Err(2);
+                };
+                self.count.fetch_sub(1, Ordering::Relaxed);
+                drop(notes);
+                {
+                    note.status.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
+                }
+                note.condition.notify_one();
+                return Ok(None);
             }
-            if flags & DISABLE == 0 {
+            if flags & ENABLE != 0 {
                 return Err(22);
             }
-            if notes.len() == MAX_SYNC_WAITERS {
-                return Err(35);
+            if let Some(note) = notes.get(&key) {
+                Arc::clone(note)
+            } else {
+                if flags & ADD == 0 {
+                    return Err(2);
+                }
+                if flags & DISABLE == 0 {
+                    return Err(22);
+                }
+                let prev = self.count.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_SYNC_WAITERS {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(35);
+                }
+                let note = Arc::new(Waiter::default());
+                notes.insert(key, Arc::clone(&note));
+                note
             }
-            let note = Arc::new(Waiter::default());
-            notes.insert(key, Arc::clone(&note));
-            note
         };
+        // Update and notify outside the shard lock to eliminate lock nesting.
         let mut status = note.status.lock().unwrap_or_else(|e| e.into_inner());
         if command == 8 {
             status.woken = true;
-            note.condition.notify_all();
+            drop(status);
+            note.condition.notify_one();
             return Ok(None);
         }
         if status.thread.is_some_and(|owner| owner != thread) {

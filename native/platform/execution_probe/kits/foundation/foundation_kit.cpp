@@ -1,9 +1,11 @@
 #include "foundation_kit.h"
+#include "../photos/photos_kit.h"
 
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -17,6 +19,7 @@ namespace {
 
 struct UserDefaultsSuiteStore {
     void *dict = nullptr; // retained guest NSMutableDictionary*
+    void *registeredDefaults = nullptr; // retained guest NSMutableDictionary* (in-memory only)
     std::unordered_set<std::string> removedKeys;
     std::string guestPlistPath;
 };
@@ -32,6 +35,9 @@ struct FoundationGuestState {
     bool appearanceTintInstalled = false;
     bool deviceIdInstalled = false;
     bool utTypeInstalled = false;
+    bool pasteboardInstalled = false;
+    bool securityScopedUrlInstalled = false;
+    void *generalPasteboardObj = nullptr; // retained HMStandalonePasteboard
     void *origAppearanceTintColor = nullptr;
     void *origNumberFromString = nullptr;
     void *origIdentifierForVendor = nullptr;
@@ -51,8 +57,16 @@ struct FoundationGuestState {
     void *origUserDefaultsDictionaryForKey = nullptr;
     void *origUserDefaultsDataForKey = nullptr;
     void *origUserDefaultsStringArrayForKey = nullptr;
+    void *origUserDefaultsUrlForKey = nullptr;
+    void *origUserDefaultsSetUrlForKey = nullptr;
+    void *origUserDefaultsDictionaryRepresentation = nullptr;
+    void *origUserDefaultsRegisterDefaults = nullptr;
+    void *origUserDefaultsSynchronize = nullptr;
+    void *origUserDefaultsPersistentDomainForName = nullptr;
+    void *origUserDefaultsRemovePersistentDomainForName = nullptr;
     std::unordered_map<std::string, UserDefaultsSuiteStore> userDefaultsSuites;
     std::vector<void *> pendingAttHandlers;
+    std::vector<void *> filePresenters;
     void *blockCopyFn = nullptr;
     bool blockCopyLookedUp = false;
     void *blockReleaseFn = nullptr;
@@ -337,15 +351,8 @@ void WithSigSafeUserDefaultsLock(Fn &&fn)
 // /var/mobile/Library/Preferences/<suite>.plist while still forwarding to
 // original NSUserDefaults methods for KVO (@AppStorage) and registerDefaults:.
 
-std::string ResolveUserDefaultsSuiteKey(const GuestSceneCalls &calls, void *self)
+std::string SanitizeUserDefaultsSuiteKey(const std::string &raw)
 {
-    std::string raw = "standard";
-    if (self && calls.lookup(self, "_identifier")) {
-        if (void *ident = calls.callObject(self, "_identifier")) {
-            std::string s = GuestStringToUtf8(calls, ident);
-            if (!s.empty()) raw = s;
-        }
-    }
     std::string safe;
     safe.reserve(raw.size());
     for (unsigned char c : raw) {
@@ -359,10 +366,21 @@ std::string ResolveUserDefaultsSuiteKey(const GuestSceneCalls &calls, void *self
     return safe.empty() ? std::string("standard") : safe;
 }
 
-UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &calls, void *self)
+std::string ResolveUserDefaultsSuiteKey(const GuestSceneCalls &calls, void *self)
+{
+    std::string raw = "standard";
+    if (self && calls.lookup(self, "_identifier")) {
+        if (void *ident = calls.callObject(self, "_identifier")) {
+            std::string s = GuestStringToUtf8(calls, ident);
+            if (!s.empty()) raw = s;
+        }
+    }
+    return SanitizeUserDefaultsSuiteKey(raw);
+}
+
+UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteByKeyLocked(const GuestSceneCalls &calls, const std::string &key)
 {
     UserDefaultsDepthGuard depth;
-    const std::string key = ResolveUserDefaultsSuiteKey(calls, self);
     auto &suites = gFoundationGuest.current().userDefaultsSuites;
     auto it = suites.find(key);
     if (it != suites.end()) return it->second;
@@ -396,6 +414,13 @@ UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &
     return inserted->second;
 }
 
+UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &calls, void *self)
+{
+    UserDefaultsDepthGuard depth;
+    const std::string key = ResolveUserDefaultsSuiteKey(calls, self);
+    return GetOrLoadUserDefaultsSuiteByKeyLocked(calls, key);
+}
+
 void PersistUserDefaultsSuiteLocked(const GuestSceneCalls &calls, const UserDefaultsSuiteStore &store)
 {
     if (!store.dict || store.guestPlistPath.empty()) return;
@@ -418,6 +443,16 @@ bool LookupUserDefaultsLocal(const GuestSceneCalls &calls, void *self, void *key
         if (suite.dict) {
             UserDefaultsDepthGuard depth;
             if (void *val = calls.callObjects(suite.dict, "objectForKey:", key)) {
+                calls.callObject(val, "retain");
+                calls.callObject(val, "autorelease");
+                *valueOut = val;
+                found = true;
+                return;
+            }
+        }
+        if (suite.registeredDefaults) {
+            UserDefaultsDepthGuard depth;
+            if (void *val = calls.callObjects(suite.registeredDefaults, "objectForKey:", key)) {
                 calls.callObject(val, "retain");
                 calls.callObject(val, "autorelease");
                 *valueOut = val;
@@ -758,13 +793,428 @@ void HookUserDefaultsRemoveObjectForKey(void *self, void *cmd, void *key)
     }
 }
 
+void *DecodeUrlFromDefaultsValue(const GuestSceneCalls &calls, void *val)
+{
+    if (!val) return nullptr;
+    using IsKindFn = bool (*)(void *, void *, void *);
+    void *isKindImp = calls.lookup(val, "isKindOfClass:");
+    if (!isKindImp) return nullptr;
+    void *selIsKind = calls.selector("isKindOfClass:");
+    auto isKind = [&](const char *clsName) -> bool {
+        void *cls = calls.getClass(clsName);
+        if (!cls) return false;
+        SyncCurrentGuestX18();
+        return reinterpret_cast<IsKindFn>(isKindImp)(val, selIsKind, cls);
+    };
+    void *urlCls = calls.getClass("NSURL");
+    if (!urlCls) return nullptr;
+    if (isKind("NSURL")) {
+        return val;
+    }
+    if (isKind("NSString")) {
+        std::string s = GuestStringToUtf8(calls, val);
+        if (s.empty()) return nullptr;
+        if (s[0] == '/' || s[0] == '~') {
+            void *expanded = calls.lookup(val, "stringByExpandingTildeInPath")
+                ? calls.callObject(val, "stringByExpandingTildeInPath") : val;
+            return calls.callObjects(urlCls, "fileURLWithPath:", expanded);
+        }
+        return calls.callObjects(urlCls, "URLWithString:", val);
+    }
+    if (isKind("NSData")) {
+        if (void *unarchCls = calls.getClass("NSKeyedUnarchiver")) {
+            if (void *imp = calls.lookup(unarchCls, "unarchivedObjectOfClass:fromData:error:")) {
+                using UnarchFn = void *(*)(void *, void *, void *, void *, void **);
+                void *err = nullptr;
+                SyncCurrentGuestX18();
+                if (void *u = reinterpret_cast<UnarchFn>(imp)(
+                        unarchCls, calls.selector("unarchivedObjectOfClass:fromData:error:"),
+                        urlCls, val, &err)) {
+                    return u;
+                }
+            }
+            if (calls.lookup(unarchCls, "unarchiveObjectWithData:")) {
+                if (void *u = calls.callObjects(unarchCls, "unarchiveObjectWithData:", val)) {
+                    if (void *uKindImp = calls.lookup(u, "isKindOfClass:")) {
+                        SyncCurrentGuestX18();
+                        if (reinterpret_cast<IsKindFn>(uKindImp)(u, selIsKind, urlCls)) {
+                            return u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+void *HookUserDefaultsUrlForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsUrlForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : nullptr;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return nullptr;
+        UserDefaultsDepthGuard depth;
+        return DecodeUrlFromDefaultsValue(calls, val);
+    }
+    if (gUserDefaultsMutateOrigDepth > 0) {
+        return nullptr;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return nullptr;
+}
+
+void HookUserDefaultsSetUrlForKey(void *self, void *cmd, void *url, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void (*)(void *, void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsSetUrlForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        if (orig) {
+            SyncCurrentGuestX18();
+            orig(self, cmd, url, key);
+        }
+        return;
+    }
+    GuestSceneCalls calls;
+    WithSigSafeUserDefaultsLock([&]() {
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        std::string keyUtf8;
+        if (calls.lookup(key, "UTF8String")) keyUtf8 = GuestStringToUtf8(calls, key);
+        if (suite.dict) {
+            UserDefaultsDepthGuard depth;
+            if (!url) {
+                if (!keyUtf8.empty()) suite.removedKeys.insert(keyUtf8);
+                calls.callObjects(suite.dict, "removeObjectForKey:", key);
+            } else {
+                // Store a plist-serializable representation (archived NSData or absoluteString)
+                // so writeToFile:atomically: always succeeds and URLForKey: restores the NSURL.
+                void *stored = nullptr;
+                if (void *archCls = calls.getClass("NSKeyedArchiver")) {
+                    if (void *imp = calls.lookup(archCls, "archivedDataWithRootObject:requiringSecureCoding:error:")) {
+                        using ArchFn = void *(*)(void *, void *, void *, bool, void **);
+                        void *err = nullptr;
+                        SyncCurrentGuestX18();
+                        stored = reinterpret_cast<ArchFn>(imp)(
+                            archCls, calls.selector("archivedDataWithRootObject:requiringSecureCoding:error:"),
+                            url, true, &err);
+                    }
+                }
+                if (!stored && calls.lookup(url, "absoluteString")) {
+                    stored = calls.callObject(url, "absoluteString");
+                }
+                if (stored) {
+                    if (!keyUtf8.empty()) suite.removedKeys.erase(keyUtf8);
+                    calls.callObjects(suite.dict, "setObject:forKey:", stored, key);
+                }
+            }
+            PersistUserDefaultsSuiteLocked(calls, suite);
+        }
+    });
+    if (orig) {
+        UserDefaultsMutateOrigGuard mutateGuard;
+        SyncCurrentGuestX18();
+        orig(self, cmd, url, key);
+    }
+}
+
+void *HookUserDefaultsDictionaryRepresentation(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsDictionaryRepresentation);
+    if (gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd) : nullptr;
+    }
+    GuestSceneCalls calls;
+    void *origDict = nullptr;
+    if (orig) {
+        UserDefaultsDepthGuard depth;
+        SyncCurrentGuestX18();
+        origDict = orig(self, cmd);
+    }
+    void *result = nullptr;
+    WithSigSafeUserDefaultsLock([&]() {
+        UserDefaultsDepthGuard depth;
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        void *mutCls = calls.getClass("NSMutableDictionary");
+        if (!mutCls) {
+            result = origDict;
+            return;
+        }
+        void *merged = calls.callObject(mutCls, "dictionary");
+        if (!merged) {
+            result = origDict;
+            return;
+        }
+        if (origDict) {
+            calls.callObjects(merged, "addEntriesFromDictionary:", origDict);
+        }
+        for (const auto &rk : suite.removedKeys) {
+            if (void *rkNs = Utf8ToGuestString(calls, rk.c_str())) {
+                calls.callObjects(merged, "removeObjectForKey:", rkNs);
+            }
+        }
+        if (suite.registeredDefaults) {
+            void *regKeys = calls.callObject(suite.registeredDefaults, "allKeys");
+            const uint64_t regCount = regKeys ? calls.callCount(regKeys, "count") : 0;
+            void *atImp = regKeys ? calls.lookup(regKeys, "objectAtIndex:") : nullptr;
+            using AtFn = void *(*)(void *, void *, uint64_t);
+            for (uint64_t i = 0; atImp && i < regCount; ++i) {
+                SyncCurrentGuestX18();
+                void *k = reinterpret_cast<AtFn>(atImp)(regKeys, calls.selector("objectAtIndex:"), i);
+                if (!k) continue;
+                if (!calls.callObjects(merged, "objectForKey:", k)) {
+                    if (void *v = calls.callObjects(suite.registeredDefaults, "objectForKey:", k)) {
+                        calls.callObjects(merged, "setObject:forKey:", v, k);
+                    }
+                }
+            }
+        }
+        if (suite.dict) {
+            calls.callObjects(merged, "addEntriesFromDictionary:", suite.dict);
+        }
+        result = merged;
+    });
+    return result ? result : origDict;
+}
+
+void HookUserDefaultsRegisterDefaults(void *self, void *cmd, void *registrationDict)
+{
+    GuestX18Guard guard;
+    using OrigFn = void (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsRegisterDefaults);
+    if (!registrationDict || gUserDefaultsBridgeDepth > 0) {
+        if (orig) {
+            SyncCurrentGuestX18();
+            orig(self, cmd, registrationDict);
+        }
+        return;
+    }
+    GuestSceneCalls calls;
+    WithSigSafeUserDefaultsLock([&]() {
+        UserDefaultsDepthGuard depth;
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        if (!suite.registeredDefaults) {
+            if (void *mutCls = calls.getClass("NSMutableDictionary")) {
+                if (void *allocObj = calls.callObject(mutCls, "alloc")) {
+                    suite.registeredDefaults = calls.callObject(allocObj, "init");
+                }
+            }
+        }
+        if (suite.registeredDefaults) {
+            calls.callObjects(suite.registeredDefaults, "addEntriesFromDictionary:", registrationDict);
+        }
+    });
+    if (orig) {
+        UserDefaultsMutateOrigGuard mutateGuard;
+        SyncCurrentGuestX18();
+        orig(self, cmd, registrationDict);
+    }
+}
+
+bool HookUserDefaultsSynchronize(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    using OrigFn = bool (*)(void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsSynchronize);
+    if (gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd) : true;
+    }
+    GuestSceneCalls calls;
+    WithSigSafeUserDefaultsLock([&]() {
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        PersistUserDefaultsSuiteLocked(calls, suite);
+    });
+    if (orig) {
+        UserDefaultsDepthGuard depth;
+        SyncCurrentGuestX18();
+        (void)orig(self, cmd);
+    }
+    return true;
+}
+
+std::string ResolveDomainSuiteKey(const GuestSceneCalls &calls, const std::string &rawName)
+{
+    const std::string sanitized = SanitizeUserDefaultsSuiteKey(rawName);
+    auto &suites = gFoundationGuest.current().userDefaultsSuites;
+    if (suites.find(sanitized) != suites.end()) return sanitized;
+    if (void *bundleCls = calls.getClass("NSBundle")) {
+        if (void *mainBundle = calls.callObject(bundleCls, "mainBundle")) {
+            if (void *bid = calls.callObject(mainBundle, "bundleIdentifier")) {
+                if (GuestStringToUtf8(calls, bid) == rawName && suites.find("standard") != suites.end()) {
+                    return "standard";
+                }
+            }
+        }
+    }
+    return sanitized;
+}
+
+void *HookUserDefaultsPersistentDomainForName(void *self, void *cmd, void *domainName)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsPersistentDomainForName);
+    if (!domainName || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, domainName) : nullptr;
+    }
+    GuestSceneCalls calls;
+    void *origDict = nullptr;
+    if (orig) {
+        UserDefaultsDepthGuard depth;
+        SyncCurrentGuestX18();
+        origDict = orig(self, cmd, domainName);
+    }
+    const std::string rawName = calls.lookup(domainName, "UTF8String")
+        ? GuestStringToUtf8(calls, domainName) : std::string();
+    if (rawName.empty()) return origDict;
+    void *result = nullptr;
+    WithSigSafeUserDefaultsLock([&]() {
+        UserDefaultsDepthGuard depth;
+        const std::string key = ResolveDomainSuiteKey(calls, rawName);
+        auto &suite = GetOrLoadUserDefaultsSuiteByKeyLocked(calls, key);
+        const uint64_t localCount = suite.dict ? calls.callCount(suite.dict, "count") : 0;
+        if (localCount == 0 && suite.removedKeys.empty()) {
+            result = origDict;
+            return;
+        }
+        void *mutCls = calls.getClass("NSMutableDictionary");
+        if (!mutCls) {
+            result = origDict;
+            return;
+        }
+        void *merged = calls.callObject(mutCls, "dictionary");
+        if (!merged) {
+            result = origDict;
+            return;
+        }
+        if (origDict) {
+            calls.callObjects(merged, "addEntriesFromDictionary:", origDict);
+        }
+        for (const auto &rk : suite.removedKeys) {
+            if (void *rkNs = Utf8ToGuestString(calls, rk.c_str())) {
+                calls.callObjects(merged, "removeObjectForKey:", rkNs);
+            }
+        }
+        if (suite.dict) {
+            calls.callObjects(merged, "addEntriesFromDictionary:", suite.dict);
+        }
+        result = calls.callCount(merged, "count") > 0 ? merged : nullptr;
+    });
+    return result;
+}
+
+void HookUserDefaultsRemovePersistentDomainForName(void *self, void *cmd, void *domainName)
+{
+    GuestX18Guard guard;
+    using OrigFn = void (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsRemovePersistentDomainForName);
+    if (!domainName || gUserDefaultsBridgeDepth > 0) {
+        if (orig) {
+            SyncCurrentGuestX18();
+            orig(self, cmd, domainName);
+        }
+        return;
+    }
+    GuestSceneCalls calls;
+    const std::string rawName = calls.lookup(domainName, "UTF8String")
+        ? GuestStringToUtf8(calls, domainName) : std::string();
+    if (!rawName.empty()) {
+        WithSigSafeUserDefaultsLock([&]() {
+            UserDefaultsDepthGuard depth;
+            const std::string key = ResolveDomainSuiteKey(calls, rawName);
+            auto &suite = GetOrLoadUserDefaultsSuiteByKeyLocked(calls, key);
+            if (suite.dict) {
+                if (void *allKeys = calls.callObject(suite.dict, "allKeys")) {
+                    const uint64_t count = calls.callCount(allKeys, "count");
+                    void *atImp = calls.lookup(allKeys, "objectAtIndex:");
+                    using AtFn = void *(*)(void *, void *, uint64_t);
+                    for (uint64_t i = 0; atImp && i < count; ++i) {
+                        SyncCurrentGuestX18();
+                        void *k = reinterpret_cast<AtFn>(atImp)(allKeys, calls.selector("objectAtIndex:"), i);
+                        if (k && calls.lookup(k, "UTF8String")) {
+                            std::string ks = GuestStringToUtf8(calls, k);
+                            if (!ks.empty()) suite.removedKeys.insert(std::move(ks));
+                        }
+                    }
+                }
+                calls.callObject(suite.dict, "removeAllObjects");
+                PersistUserDefaultsSuiteLocked(calls, suite);
+            }
+        });
+    }
+    if (orig) {
+        UserDefaultsMutateOrigGuard mutateGuard;
+        SyncCurrentGuestX18();
+        orig(self, cmd, domainName);
+    }
+}
+
 // ============================================================================
-// 13. NSFileCoordinator Local In-Process Bridge
+// 13. NSFileCoordinator Local In-Process Bridge & Local File Access
 // ============================================================================
 // Without com.apple.FileCoordination daemon, NSFileCoordinator blocks forever
 // on an XPC semaphore waiting for filecoordinationd. Execute accessor blocks
 // locally without holding a host mutex across guest code (a worker fault/siglongjmp
 // inside the accessor would otherwise leak the host lock and deadlock the app).
+
+bool IsStandaloneFoundationMode()
+{
+    return !CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire);
+}
+
+void *FoundationInitNSObject(GuestSceneCalls &calls, void *obj)
+{
+    if (!obj) return nullptr;
+    if (void *nsObj = calls.getClass("NSObject")) {
+        using GetMethodFn = void *(*)(void *, void *);
+        using GetImpFn = void *(*)(void *);
+        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+        if (getMethod && getImp) {
+            void *sel = calls.selector("init");
+            if (void *m = getMethod(nsObj, sel)) {
+                if (void *imp = getImp(m)) {
+                    using InitFn = void *(*)(void *, void *);
+                    SyncCurrentGuestX18();
+                    return reinterpret_cast<InitFn>(imp)(obj, sel);
+                }
+            }
+        }
+    }
+    return obj;
+}
+
+struct FileCoordNoopBlockDescriptor {
+    unsigned long reserved;
+    unsigned long size;
+};
+
+struct FileCoordNoopBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(void *);
+    FileCoordNoopBlockDescriptor *descriptor;
+};
+
+FileCoordNoopBlockDescriptor gFileCoordNoopDesc {0, sizeof(FileCoordNoopBlock)};
+void FileCoordNoopCompletionInvoke(void *) { GuestX18Guard guard; }
 
 void HookFileCoordSingleURL(void *, void *, void *url, uint64_t, void **errorOut, void *accessor)
 {
@@ -787,6 +1237,610 @@ void HookFileCoordIntents(void *, void *, void *, void *, void *accessor)
     GuestX18Guard guard;
     if (!accessor) return;
     InvokeBlockVoidPtr(accessor, nullptr);
+}
+
+void HookFileCoordPrepareBatch(
+    void *, void *, void *, uint64_t, void *, uint64_t, void **errorOut, void *batchAccessor)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    if (!batchAccessor) return;
+    using DlsymFn = void *(*)(void *, const char *);
+    void *globalIsa = nullptr;
+    if (auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
+        SyncCurrentGuestX18();
+        globalIsa = dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_NSConcreteGlobalBlock");
+    }
+    static FileCoordNoopBlock sCompletionBlock {
+        nullptr,
+        (1u << 28) /* BLOCK_IS_GLOBAL */,
+        0,
+        &FileCoordNoopCompletionInvoke,
+        &gFileCoordNoopDesc
+    };
+    if (globalIsa) sCompletionBlock.isa = globalIsa;
+    InvokeBlockVoidPtr(batchAccessor, globalIsa ? static_cast<void *>(&sCompletionBlock) : nullptr);
+}
+
+void *HookFileCoordInitWithPresenter(void *self, void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return FoundationInitNSObject(calls, self);
+}
+
+std::mutex gFilePresentersMutex;
+
+void HookFileCoordAddPresenter(void *, void *, void *presenter)
+{
+    GuestX18Guard guard;
+    if (!presenter) return;
+    std::lock_guard<std::mutex> lock(gFilePresentersMutex);
+    auto &presenters = gFoundationGuest.current().filePresenters;
+    for (void *p : presenters) {
+        if (p == presenter) return;
+    }
+    if (presenters.size() < 64) {
+        presenters.push_back(presenter);
+    }
+}
+
+void HookFileCoordRemovePresenter(void *, void *, void *presenter)
+{
+    GuestX18Guard guard;
+    if (!presenter) return;
+    std::lock_guard<std::mutex> lock(gFilePresentersMutex);
+    auto &presenters = gFoundationGuest.current().filePresenters;
+    for (auto it = presenters.begin(); it != presenters.end(); ++it) {
+        if (*it == presenter) {
+            presenters.erase(it);
+            break;
+        }
+    }
+}
+
+void *HookFileCoordFilePresenters(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    void *mutCls = calls.getClass("NSMutableArray");
+    void *arr = mutCls ? calls.callObject(mutCls, "array") : CreateGuestEmptyArray(calls);
+    if (arr) {
+        std::lock_guard<std::mutex> lock(gFilePresentersMutex);
+        for (void *p : gFoundationGuest.current().filePresenters) {
+            if (p) calls.callObjects(arr, "addObject:", p);
+        }
+    }
+    return arr;
+}
+
+void HookFileCoordNoopTwoArgs(void *, void *, void *, void *)
+{
+    GuestX18Guard guard;
+}
+
+bool HookUrlStartSecurityScoped(void *self, void *)
+{
+    GuestX18Guard guard;
+    return self != nullptr;
+}
+
+void HookUrlStopSecurityScoped(void *, void *)
+{
+    GuestX18Guard guard;
+}
+
+// ============================================================================
+// 13b. UIPasteboard In-Process + HarmonyOS System Pasteboard Bridge
+// ============================================================================
+
+struct HmosPasteboardApi {
+    bool resolved = false;
+    void *(*pasteboardCreate)() = nullptr;
+    void (*pasteboardDestroy)(void *) = nullptr;
+    bool (*pasteboardHasData)(void *) = nullptr;
+    void *(*pasteboardGetData)(void *, int *) = nullptr;
+    int (*pasteboardSetData)(void *, void *) = nullptr;
+    void *(*udmfDataCreate)() = nullptr;
+    void (*udmfDataDestroy)(void *) = nullptr;
+    int (*udmfDataAddRecord)(void *, void *) = nullptr;
+    void **(*udmfDataGetRecords)(void *, unsigned int *) = nullptr;
+    void *(*udmfRecordCreate)() = nullptr;
+    void (*udmfRecordDestroy)(void *) = nullptr;
+    int (*udmfRecordAddPlainText)(void *, void *) = nullptr;
+    int (*udmfRecordGetPlainText)(void *, void *) = nullptr;
+    void *(*udsPlainTextCreate)() = nullptr;
+    void (*udsPlainTextDestroy)(void *) = nullptr;
+    const char *(*udsPlainTextGetContent)(void *) = nullptr;
+    int (*udsPlainTextSetContent)(void *, const char *) = nullptr;
+
+    void ensure()
+    {
+        if (resolved) return;
+        resolved = true;
+        void *pb = dlopen("libpasteboard.so", RTLD_LAZY);
+        void *udmf = dlopen("libudmf.so", RTLD_LAZY);
+        if (!pb || !udmf) return;
+        pasteboardCreate = reinterpret_cast<decltype(pasteboardCreate)>(dlsym(pb, "OH_Pasteboard_Create"));
+        pasteboardDestroy = reinterpret_cast<decltype(pasteboardDestroy)>(dlsym(pb, "OH_Pasteboard_Destroy"));
+        pasteboardHasData = reinterpret_cast<decltype(pasteboardHasData)>(dlsym(pb, "OH_Pasteboard_HasData"));
+        pasteboardGetData = reinterpret_cast<decltype(pasteboardGetData)>(dlsym(pb, "OH_Pasteboard_GetData"));
+        pasteboardSetData = reinterpret_cast<decltype(pasteboardSetData)>(dlsym(pb, "OH_Pasteboard_SetData"));
+        udmfDataCreate = reinterpret_cast<decltype(udmfDataCreate)>(dlsym(udmf, "OH_UdmfData_Create"));
+        udmfDataDestroy = reinterpret_cast<decltype(udmfDataDestroy)>(dlsym(udmf, "OH_UdmfData_Destroy"));
+        udmfDataAddRecord = reinterpret_cast<decltype(udmfDataAddRecord)>(dlsym(udmf, "OH_UdmfData_AddRecord"));
+        udmfDataGetRecords = reinterpret_cast<decltype(udmfDataGetRecords)>(dlsym(udmf, "OH_UdmfData_GetRecords"));
+        udmfRecordCreate = reinterpret_cast<decltype(udmfRecordCreate)>(dlsym(udmf, "OH_UdmfRecord_Create"));
+        udmfRecordDestroy = reinterpret_cast<decltype(udmfRecordDestroy)>(dlsym(udmf, "OH_UdmfRecord_Destroy"));
+        udmfRecordAddPlainText = reinterpret_cast<decltype(udmfRecordAddPlainText)>(dlsym(udmf, "OH_UdmfRecord_AddPlainText"));
+        udmfRecordGetPlainText = reinterpret_cast<decltype(udmfRecordGetPlainText)>(dlsym(udmf, "OH_UdmfRecord_GetPlainText"));
+        udsPlainTextCreate = reinterpret_cast<decltype(udsPlainTextCreate)>(dlsym(udmf, "OH_UdsPlainText_Create"));
+        udsPlainTextDestroy = reinterpret_cast<decltype(udsPlainTextDestroy)>(dlsym(udmf, "OH_UdsPlainText_Destroy"));
+        udsPlainTextGetContent = reinterpret_cast<decltype(udsPlainTextGetContent)>(dlsym(udmf, "OH_UdsPlainText_GetContent"));
+        udsPlainTextSetContent = reinterpret_cast<decltype(udsPlainTextSetContent)>(dlsym(udmf, "OH_UdsPlainText_SetContent"));
+    }
+
+    bool readyWrite() const
+    {
+        return pasteboardCreate && pasteboardDestroy && pasteboardSetData &&
+               udmfDataCreate && udmfDataDestroy && udmfDataAddRecord &&
+               udmfRecordCreate && udmfRecordDestroy && udmfRecordAddPlainText &&
+               udsPlainTextCreate && udsPlainTextDestroy && udsPlainTextSetContent;
+    }
+
+    bool readyRead() const
+    {
+        return pasteboardCreate && pasteboardDestroy && pasteboardHasData && pasteboardGetData &&
+               udmfDataDestroy && udmfDataGetRecords && udmfRecordGetPlainText &&
+               udsPlainTextCreate && udsPlainTextDestroy && udsPlainTextGetContent;
+    }
+};
+
+HmosPasteboardApi &FoundationPasteboardApi()
+{
+    static HmosPasteboardApi api;
+    api.ensure();
+    return api;
+}
+
+struct PasteboardStore {
+    std::vector<std::string> strings;
+    std::vector<std::string> urls;
+    std::string lastSyncedHmosText;
+    int64_t changeCount = 0;
+};
+
+std::mutex gPasteboardMutex;
+PasteboardStore gPasteboardStore;
+thread_local int gPasteboardBridgeDepth = 0;
+
+bool PasteboardLooksLikeUrl(const std::string &s)
+{
+    return s.find("://") != std::string::npos ||
+           s.rfind("mailto:", 0) == 0 ||
+           s.rfind("tel:", 0) == 0;
+}
+
+void SyncPasteboardToHmos(const std::string &utf8)
+{
+    auto &api = FoundationPasteboardApi();
+    if (!api.readyWrite()) return;
+    void *pb = api.pasteboardCreate();
+    void *data = api.udmfDataCreate();
+    void *record = api.udmfRecordCreate();
+    void *plain = api.udsPlainTextCreate();
+    if (pb && data && record && plain) {
+        api.udsPlainTextSetContent(plain, utf8.c_str());
+        api.udmfRecordAddPlainText(record, plain);
+        api.udmfDataAddRecord(data, record);
+        (void)api.pasteboardSetData(pb, data);
+    }
+    if (plain) api.udsPlainTextDestroy(plain);
+    if (record) api.udmfRecordDestroy(record);
+    if (data) api.udmfDataDestroy(data);
+    if (pb) api.pasteboardDestroy(pb);
+}
+
+void PullPasteboardFromHmosLocked()
+{
+    if (gPasteboardBridgeDepth > 0) return;
+    ++gPasteboardBridgeDepth;
+    std::string sysText;
+    bool gotSys = false;
+    auto &api = FoundationPasteboardApi();
+    if (api.readyRead()) {
+        if (void *pb = api.pasteboardCreate()) {
+            if (api.pasteboardHasData(pb)) {
+                int status = -1;
+                if (void *data = api.pasteboardGetData(pb, &status)) {
+                    if (status == 0) {
+                        unsigned int count = 0;
+                        void **records = api.udmfDataGetRecords(data, &count);
+                        for (unsigned int i = 0; records && i < count; ++i) {
+                            void *plain = api.udsPlainTextCreate();
+                            if (!plain) continue;
+                            if (api.udmfRecordGetPlainText(records[i], plain) == 0) {
+                                const char *content = api.udsPlainTextGetContent(plain);
+                                if (content && content[0] != '\0') {
+                                    sysText = content;
+                                    gotSys = true;
+                                    api.udsPlainTextDestroy(plain);
+                                    break;
+                                }
+                            }
+                            api.udsPlainTextDestroy(plain);
+                        }
+                    }
+                    api.udmfDataDestroy(data);
+                }
+            }
+            api.pasteboardDestroy(pb);
+        }
+    }
+    --gPasteboardBridgeDepth;
+    if (gotSys && sysText != gPasteboardStore.lastSyncedHmosText) {
+        gPasteboardStore.lastSyncedHmosText = sysText;
+        gPasteboardStore.strings.clear();
+        gPasteboardStore.urls.clear();
+        gPasteboardStore.strings.push_back(sysText);
+        if (PasteboardLooksLikeUrl(sysText)) {
+            gPasteboardStore.urls.push_back(sysText);
+        }
+        ++gPasteboardStore.changeCount;
+    }
+}
+
+void *HookPasteboardGeneral(void *cls, void *)
+{
+    GuestX18Guard guard;
+    auto &fg = gFoundationGuest.current();
+    if (fg.generalPasteboardObj) return fg.generalPasteboardObj;
+    GuestSceneCalls calls;
+    void *obj = FoundationInitNSObject(calls, calls.callObject(cls, "alloc"));
+    if (obj) fg.generalPasteboardObj = obj; // +1 retained singleton
+    return obj;
+}
+
+void *HookPasteboardName(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "com.apple.UIKit.pboard.general");
+}
+
+int64_t HookPasteboardChangeCount(void *, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gPasteboardMutex);
+    PullPasteboardFromHmosLocked();
+    return gPasteboardStore.changeCount;
+}
+
+void *HookPasteboardString(void *, void *)
+{
+    GuestX18Guard guard;
+    std::string val;
+    bool hasVal = false;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        PullPasteboardFromHmosLocked();
+        if (!gPasteboardStore.strings.empty()) {
+            val = gPasteboardStore.strings.front();
+            hasVal = true;
+        } else if (!gPasteboardStore.urls.empty()) {
+            val = gPasteboardStore.urls.front();
+            hasVal = true;
+        }
+    }
+    if (!hasVal) return nullptr;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, val.c_str());
+}
+
+void HookPasteboardSetString(void *, void *, void *strObj)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string utf8;
+    bool hasStr = false;
+    if (strObj) {
+        utf8 = GuestStringToUtf8(calls, strObj);
+        hasStr = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        gPasteboardStore.strings.clear();
+        gPasteboardStore.urls.clear();
+        if (hasStr) {
+            gPasteboardStore.strings.push_back(utf8);
+            if (PasteboardLooksLikeUrl(utf8)) {
+                gPasteboardStore.urls.push_back(utf8);
+            }
+            gPasteboardStore.lastSyncedHmosText = utf8;
+        } else {
+            gPasteboardStore.lastSyncedHmosText.clear();
+        }
+        ++gPasteboardStore.changeCount;
+    }
+    if (hasStr) SyncPasteboardToHmos(utf8);
+}
+
+void *HookPasteboardStrings(void *, void *)
+{
+    GuestX18Guard guard;
+    std::vector<std::string> copy;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        PullPasteboardFromHmosLocked();
+        copy = !gPasteboardStore.strings.empty() ? gPasteboardStore.strings : gPasteboardStore.urls;
+    }
+    if (copy.empty()) return nullptr;
+    GuestSceneCalls calls;
+    void *mutCls = calls.getClass("NSMutableArray");
+    void *arr = mutCls ? calls.callObject(mutCls, "array") : nullptr;
+    if (!arr) return nullptr;
+    for (const auto &s : copy) {
+        if (void *ns = Utf8ToGuestString(calls, s.c_str())) {
+            calls.callObjects(arr, "addObject:", ns);
+        }
+    }
+    return arr;
+}
+
+void HookPasteboardSetStrings(void *, void *, void *arrObj)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::vector<std::string> list;
+    if (arrObj) {
+        const uint64_t count = calls.callCount(arrObj, "count");
+        for (uint64_t i = 0; i < count && i < 64; ++i) {
+            void *elem = calls.callObjects(arrObj, "objectAtIndex:", reinterpret_cast<void *>(i));
+            if (elem) list.push_back(GuestStringToUtf8(calls, elem));
+        }
+    }
+    std::string primary;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        gPasteboardStore.strings = list;
+        gPasteboardStore.urls.clear();
+        for (const auto &s : list) {
+            if (PasteboardLooksLikeUrl(s)) gPasteboardStore.urls.push_back(s);
+        }
+        if (!list.empty()) {
+            primary = list.front();
+            gPasteboardStore.lastSyncedHmosText = primary;
+        } else {
+            gPasteboardStore.lastSyncedHmosText.clear();
+        }
+        ++gPasteboardStore.changeCount;
+    }
+    if (!primary.empty()) SyncPasteboardToHmos(primary);
+}
+
+void *HookPasteboardURL(void *, void *)
+{
+    GuestX18Guard guard;
+    std::string urlStr;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        PullPasteboardFromHmosLocked();
+        if (!gPasteboardStore.urls.empty()) {
+            urlStr = gPasteboardStore.urls.front();
+        } else {
+            for (const auto &s : gPasteboardStore.strings) {
+                if (PasteboardLooksLikeUrl(s)) {
+                    urlStr = s;
+                    break;
+                }
+            }
+        }
+    }
+    if (urlStr.empty()) return nullptr;
+    GuestSceneCalls calls;
+    void *urlCls = calls.getClass("NSURL");
+    void *ns = Utf8ToGuestString(calls, urlStr.c_str());
+    return (urlCls && ns) ? calls.callObjects(urlCls, "URLWithString:", ns) : nullptr;
+}
+
+void HookPasteboardSetURL(void *, void *, void *urlObj)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::string utf8;
+    if (urlObj && calls.lookup(urlObj, "absoluteString")) {
+        utf8 = GuestStringToUtf8(calls, calls.callObject(urlObj, "absoluteString"));
+    }
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        gPasteboardStore.urls.clear();
+        gPasteboardStore.strings.clear();
+        if (!utf8.empty()) {
+            gPasteboardStore.urls.push_back(utf8);
+            gPasteboardStore.strings.push_back(utf8);
+            gPasteboardStore.lastSyncedHmosText = utf8;
+        } else {
+            gPasteboardStore.lastSyncedHmosText.clear();
+        }
+        ++gPasteboardStore.changeCount;
+    }
+    if (!utf8.empty()) SyncPasteboardToHmos(utf8);
+}
+
+void *HookPasteboardURLs(void *, void *)
+{
+    GuestX18Guard guard;
+    std::vector<std::string> copy;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        PullPasteboardFromHmosLocked();
+        if (!gPasteboardStore.urls.empty()) {
+            copy = gPasteboardStore.urls;
+        } else {
+            for (const auto &s : gPasteboardStore.strings) {
+                if (PasteboardLooksLikeUrl(s)) copy.push_back(s);
+            }
+        }
+    }
+    if (copy.empty()) return nullptr;
+    GuestSceneCalls calls;
+    void *mutCls = calls.getClass("NSMutableArray");
+    void *urlCls = calls.getClass("NSURL");
+    void *arr = mutCls ? calls.callObject(mutCls, "array") : nullptr;
+    if (!arr || !urlCls) return nullptr;
+    for (const auto &u : copy) {
+        if (void *ns = Utf8ToGuestString(calls, u.c_str())) {
+            if (void *urlObj = calls.callObjects(urlCls, "URLWithString:", ns)) {
+                calls.callObjects(arr, "addObject:", urlObj);
+            }
+        }
+    }
+    return arr;
+}
+
+void HookPasteboardSetURLs(void *, void *, void *arrObj)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::vector<std::string> list;
+    if (arrObj) {
+        const uint64_t count = calls.callCount(arrObj, "count");
+        for (uint64_t i = 0; i < count && i < 64; ++i) {
+            void *elem = calls.callObjects(arrObj, "objectAtIndex:", reinterpret_cast<void *>(i));
+            if (elem && calls.lookup(elem, "absoluteString")) {
+                std::string u = GuestStringToUtf8(calls, calls.callObject(elem, "absoluteString"));
+                if (!u.empty()) list.push_back(std::move(u));
+            }
+        }
+    }
+    std::string primary;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        gPasteboardStore.urls = list;
+        gPasteboardStore.strings = list;
+        if (!list.empty()) {
+            primary = list.front();
+            gPasteboardStore.lastSyncedHmosText = primary;
+        } else {
+            gPasteboardStore.lastSyncedHmosText.clear();
+        }
+        ++gPasteboardStore.changeCount;
+    }
+    if (!primary.empty()) SyncPasteboardToHmos(primary);
+}
+
+bool HookPasteboardHasStrings(void *, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gPasteboardMutex);
+    PullPasteboardFromHmosLocked();
+    return !gPasteboardStore.strings.empty() || !gPasteboardStore.urls.empty();
+}
+
+bool HookPasteboardHasURLs(void *, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gPasteboardMutex);
+    PullPasteboardFromHmosLocked();
+    if (!gPasteboardStore.urls.empty()) return true;
+    for (const auto &s : gPasteboardStore.strings) {
+        if (PasteboardLooksLikeUrl(s)) return true;
+    }
+    return false;
+}
+
+int64_t HookPasteboardNumberOfItems(void *, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gPasteboardMutex);
+    PullPasteboardFromHmosLocked();
+    return static_cast<int64_t>(std::max(gPasteboardStore.strings.size(), gPasteboardStore.urls.size()));
+}
+
+void *HookPasteboardItems(void *, void *)
+{
+    GuestX18Guard guard;
+    std::vector<std::string> copy;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        PullPasteboardFromHmosLocked();
+        copy = !gPasteboardStore.strings.empty() ? gPasteboardStore.strings : gPasteboardStore.urls;
+    }
+    GuestSceneCalls calls;
+    void *mutArrCls = calls.getClass("NSMutableArray");
+    void *mutDictCls = calls.getClass("NSMutableDictionary");
+    void *arr = mutArrCls ? calls.callObject(mutArrCls, "array") : CreateGuestEmptyArray(calls);
+    if (!arr || !mutDictCls) return arr;
+    void *typeKey = Utf8ToGuestString(calls, "public.utf8-plain-text");
+    for (const auto &s : copy) {
+        void *dict = calls.callObject(mutDictCls, "dictionary");
+        void *ns = Utf8ToGuestString(calls, s.c_str());
+        if (dict && ns && typeKey) {
+            calls.callObjects(dict, "setObject:forKey:", ns, typeKey);
+            calls.callObjects(arr, "addObject:", dict);
+        }
+    }
+    return arr;
+}
+
+void HookPasteboardSetItems(void *, void *, void *itemsArr)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    std::vector<std::string> extracted;
+    if (itemsArr) {
+        const uint64_t count = calls.callCount(itemsArr, "count");
+        for (uint64_t i = 0; i < count && i < 32; ++i) {
+            void *dict = calls.callObjects(itemsArr, "objectAtIndex:", reinterpret_cast<void *>(i));
+            if (!dict || !calls.lookup(dict, "objectForKey:")) continue;
+            void *val = calls.callObjects(dict, "objectForKey:", Utf8ToGuestString(calls, "public.utf8-plain-text"));
+            if (!val) val = calls.callObjects(dict, "objectForKey:", Utf8ToGuestString(calls, "public.plain-text"));
+            if (!val) val = calls.callObjects(dict, "objectForKey:", Utf8ToGuestString(calls, "public.url"));
+            if (val && calls.lookup(val, "UTF8String")) {
+                extracted.push_back(GuestStringToUtf8(calls, val));
+            } else if (val && calls.lookup(val, "absoluteString")) {
+                extracted.push_back(GuestStringToUtf8(calls, calls.callObject(val, "absoluteString")));
+            }
+        }
+    }
+    std::string primary;
+    {
+        std::lock_guard<std::mutex> lock(gPasteboardMutex);
+        gPasteboardStore.strings = extracted;
+        gPasteboardStore.urls.clear();
+        for (const auto &s : extracted) {
+            if (PasteboardLooksLikeUrl(s)) gPasteboardStore.urls.push_back(s);
+        }
+        if (!extracted.empty()) {
+            primary = extracted.front();
+            gPasteboardStore.lastSyncedHmosText = primary;
+        } else {
+            gPasteboardStore.lastSyncedHmosText.clear();
+        }
+        ++gPasteboardStore.changeCount;
+    }
+    if (!primary.empty()) SyncPasteboardToHmos(primary);
+}
+
+void SwizzlePasteboardClassMethods(GuestSceneCalls &calls, void *cls)
+{
+    if (!cls) return;
+    SwizzleInstanceMethod(calls, cls, "string", reinterpret_cast<void *>(&HookPasteboardString));
+    SwizzleInstanceMethod(calls, cls, "setString:", reinterpret_cast<void *>(&HookPasteboardSetString));
+    SwizzleInstanceMethod(calls, cls, "strings", reinterpret_cast<void *>(&HookPasteboardStrings));
+    SwizzleInstanceMethod(calls, cls, "setStrings:", reinterpret_cast<void *>(&HookPasteboardSetStrings));
+    SwizzleInstanceMethod(calls, cls, "URL", reinterpret_cast<void *>(&HookPasteboardURL));
+    SwizzleInstanceMethod(calls, cls, "setURL:", reinterpret_cast<void *>(&HookPasteboardSetURL));
+    SwizzleInstanceMethod(calls, cls, "URLs", reinterpret_cast<void *>(&HookPasteboardURLs));
+    SwizzleInstanceMethod(calls, cls, "setURLs:", reinterpret_cast<void *>(&HookPasteboardSetURLs));
+    SwizzleInstanceMethod(calls, cls, "hasStrings", reinterpret_cast<void *>(&HookPasteboardHasStrings));
+    SwizzleInstanceMethod(calls, cls, "hasURLs", reinterpret_cast<void *>(&HookPasteboardHasURLs));
+    SwizzleInstanceMethod(calls, cls, "changeCount", reinterpret_cast<void *>(&HookPasteboardChangeCount));
+    SwizzleInstanceMethod(calls, cls, "numberOfItems", reinterpret_cast<void *>(&HookPasteboardNumberOfItems));
+    SwizzleInstanceMethod(calls, cls, "name", reinterpret_cast<void *>(&HookPasteboardName));
+    SwizzleInstanceMethod(calls, cls, "items", reinterpret_cast<void *>(&HookPasteboardItems));
+    SwizzleInstanceMethod(calls, cls, "setItems:", reinterpret_cast<void *>(&HookPasteboardSetItems));
+    SwizzleInstanceMethod(calls, cls, "hasImages", reinterpret_cast<void *>(&HookReturnFalse));
 }
 
 // ============================================================================
@@ -1675,6 +2729,20 @@ int InstallFoundationKit(GuestSceneCalls &calls)
                 calls, cls, "dataForKey:", reinterpret_cast<void *>(HookUserDefaultsDataForKey));
             fg.origUserDefaultsStringArrayForKey = SwizzleInstanceMethod(
                 calls, cls, "stringArrayForKey:", reinterpret_cast<void *>(HookUserDefaultsStringArrayForKey));
+            fg.origUserDefaultsUrlForKey = SwizzleInstanceMethod(
+                calls, cls, "URLForKey:", reinterpret_cast<void *>(HookUserDefaultsUrlForKey));
+            fg.origUserDefaultsSetUrlForKey = SwizzleInstanceMethod(
+                calls, cls, "setURL:forKey:", reinterpret_cast<void *>(HookUserDefaultsSetUrlForKey));
+            fg.origUserDefaultsDictionaryRepresentation = SwizzleInstanceMethod(
+                calls, cls, "dictionaryRepresentation", reinterpret_cast<void *>(HookUserDefaultsDictionaryRepresentation));
+            fg.origUserDefaultsRegisterDefaults = SwizzleInstanceMethod(
+                calls, cls, "registerDefaults:", reinterpret_cast<void *>(HookUserDefaultsRegisterDefaults));
+            fg.origUserDefaultsSynchronize = SwizzleInstanceMethod(
+                calls, cls, "synchronize", reinterpret_cast<void *>(HookUserDefaultsSynchronize));
+            fg.origUserDefaultsPersistentDomainForName = SwizzleInstanceMethod(
+                calls, cls, "persistentDomainForName:", reinterpret_cast<void *>(HookUserDefaultsPersistentDomainForName));
+            fg.origUserDefaultsRemovePersistentDomainForName = SwizzleInstanceMethod(
+                calls, cls, "removePersistentDomainForName:", reinterpret_cast<void *>(HookUserDefaultsRemovePersistentDomainForName));
             fg.userDefaultsInstalled = true;
             ++installed;
         }
@@ -1721,7 +2789,51 @@ int InstallFoundationKit(GuestSceneCalls &calls)
                 reinterpret_cast<void *>(HookFileCoordTwoURLs));
             SwizzleInstanceMethod(calls, cls, "coordinateAccessWithIntents:queue:byAccessor:",
                 reinterpret_cast<void *>(HookFileCoordIntents));
+            if (IsStandaloneFoundationMode()) {
+                SwizzleInstanceMethod(calls, cls, "prepareForReadingItemsAtURLs:options:writingItemsAtURLs:options:error:byAccessor:",
+                    reinterpret_cast<void *>(HookFileCoordPrepareBatch));
+                SwizzleInstanceMethod(calls, cls, "initWithFilePresenter:",
+                    reinterpret_cast<void *>(HookFileCoordInitWithPresenter));
+                SwizzleInstanceMethod(calls, cls, "itemAtURL:willMoveToURL:",
+                    reinterpret_cast<void *>(HookFileCoordNoopTwoArgs));
+                SwizzleInstanceMethod(calls, cls, "itemAtURL:didMoveToURL:",
+                    reinterpret_cast<void *>(HookFileCoordNoopTwoArgs));
+                SwizzleInstanceMethod(calls, cls, "itemAtURL:didChangeUbiquityAttributes:",
+                    reinterpret_cast<void *>(HookFileCoordNoopTwoArgs));
+                SwizzleInstanceMethod(calls, cls, "cancel",
+                    reinterpret_cast<void *>(HookNoopVoid));
+                SwizzleClassMethod(calls, cls, "addFilePresenter:",
+                    reinterpret_cast<void *>(HookFileCoordAddPresenter));
+                SwizzleClassMethod(calls, cls, "removeFilePresenter:",
+                    reinterpret_cast<void *>(HookFileCoordRemovePresenter));
+                SwizzleClassMethod(calls, cls, "filePresenters",
+                    reinterpret_cast<void *>(HookFileCoordFilePresenters));
+            }
             fg.fileCoordInstalled = true;
+            ++installed;
+        }
+    }
+    if (!fg.securityScopedUrlInstalled && IsStandaloneFoundationMode()) {
+        if (void *urlCls = calls.getClass("NSURL")) {
+            SwizzleInstanceMethod(calls, urlCls, "startAccessingSecurityScopedResource",
+                reinterpret_cast<void *>(HookUrlStartSecurityScoped));
+            SwizzleInstanceMethod(calls, urlCls, "stopAccessingSecurityScopedResource",
+                reinterpret_cast<void *>(HookUrlStopSecurityScoped));
+            fg.securityScopedUrlInstalled = true;
+            ++installed;
+        }
+    }
+    if (!fg.pasteboardInstalled && IsStandaloneFoundationMode()) {
+        if (void *pbCls = calls.getClass("UIPasteboard")) {
+            SwizzleClassMethod(calls, pbCls, "generalPasteboard",
+                reinterpret_cast<void *>(HookPasteboardGeneral));
+            SwizzlePasteboardClassMethods(calls, pbCls);
+            if (void *concreteCls = calls.getClass("_UIConcretePasteboard")) {
+                SwizzlePasteboardClassMethods(calls, concreteCls);
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+                "Installed standalone UIPasteboard + HMOS pasteboard bridge cls=%{public}p", pbCls);
+            fg.pasteboardInstalled = true;
             ++installed;
         }
     }
@@ -1801,10 +2913,10 @@ bool InstallAppTrackingKit(GuestSceneCalls &calls)
     return true;
 }
 
-bool DispatchFoundationEvents(GuestSceneCalls &)
+bool DispatchFoundationEvents(GuestSceneCalls &calls)
 {
     auto &fg = gFoundationGuest.current();
-    bool delivered = false;
+    bool delivered = DispatchPhotosEvents(calls);
     std::vector<void *> handlers;
     {
         std::lock_guard<std::mutex> lock(gAttMutex);

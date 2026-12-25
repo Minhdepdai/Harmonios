@@ -12,9 +12,10 @@
 //! ULF_NO_ERRNO reports errors as a negative return value without carry.
 
 use super::{Clock, CopyIn, TrapFrame};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const EFAULT: u32 = 14;
@@ -40,15 +41,54 @@ const ULF_NO_ERRNO: u32 = 0x0100_0000;
 const ULF_DEADLINE: u32 = 0x0200_0000;
 
 /// A single blocked guest thread. Wake one pops one slot; wake all drains.
+#[derive(Default)]
+struct SlotState {
+    woken: bool,
+    remaining: u64,
+}
+
 struct Slot {
-    woken: Mutex<bool>,
+    state: Mutex<SlotState>,
     cond: Condvar,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::default()),
+            cond: Condvar::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SLOT: RefCell<Option<Arc<Slot>>> = const { RefCell::new(None) };
+}
+
+/// Reuse the calling thread's cached `Arc<Slot>` when no previous waker still
+/// holds a strong reference, eliminating per-wait heap allocations on hot paths.
+#[inline]
+fn acquire_slot() -> Arc<Slot> {
+    TLS_SLOT.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if let Some(slot) = cached.as_mut() {
+            if let Some(inner) = Arc::get_mut(slot) {
+                let st = inner.state.get_mut().unwrap_or_else(|error| error.into_inner());
+                st.woken = false;
+                st.remaining = 0;
+                return Arc::clone(slot);
+            }
+        }
+        let fresh = Arc::new(Slot::new());
+        *cached = Some(Arc::clone(&fresh));
+        fresh
+    })
 }
 
 type Key = (usize, u64);
 
-type WaiterVec = Vec<Weak<Slot>>;
-type WaiterShardMap = HashMap<Key, WaiterVec>;
+type WaiterQueue = VecDeque<Arc<Slot>>;
+type WaiterShardMap = HashMap<Key, WaiterQueue>;
 
 const SHARDS: usize = 64;
 static WAITERS: std::sync::OnceLock<[Mutex<WaiterShardMap>; SHARDS]> =
@@ -56,7 +96,11 @@ static WAITERS: std::sync::OnceLock<[Mutex<WaiterShardMap>; SHARDS]> =
 
 #[inline]
 fn shard_index(key: Key) -> usize {
-    (((key.1 >> 4) ^ (key.0 as u64 >> 4)) as usize) & (SHARDS - 1)
+    let h = key
+        .1
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (key.0 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h >> 48) as usize) & (SHARDS - 1)
 }
 
 fn with_bucket<R>(key: Key, f: impl FnOnce(&mut WaiterShardMap) -> R) -> R {
@@ -185,27 +229,18 @@ pub(super) fn wait_controlled(
         Ok(value) if value != expected => return Ok(0),
         _ => {}
     }
-    let slot = std::sync::Arc::new(Slot {
-        woken: Mutex::new(false),
-        cond: Condvar::new(),
-    });
+    let slot = acquire_slot();
     // Register before re-comparing so a concurrent wake cannot be lost between
     // the value check and the block.
     with_bucket(key, |table| {
-        let list = table.entry(key).or_default();
-        list.retain(|weak| weak.strong_count() > 0);
-        list.push(std::sync::Arc::downgrade(&slot));
+        table.entry(key).or_default().push_back(Arc::clone(&slot));
     });
-    // Remove this slot and report the remaining waiter count. Never touches
-    // the slot's own lock, so it cannot deadlock against a waker.
-    let finish = |result: Result<u64, u32>| -> Result<u64, u32> {
+    // Cancel path (value mismatch, error, timeout, or shutdown): remove this
+    // slot if a waker did not already pop it, and report remaining waiters.
+    let cancel_finish = |result: Result<u64, u32>| -> Result<u64, u32> {
         let remaining = with_bucket(key, |table| {
             if let Some(list) = table.get_mut(&key) {
-                list.retain(|weak| {
-                    weak.upgrade()
-                        .map(|live| !std::sync::Arc::ptr_eq(&live, &slot))
-                        .unwrap_or(false)
-                });
+                list.retain(|live| !Arc::ptr_eq(live, &slot));
                 let remaining = list.len();
                 if list.is_empty() {
                     table.remove(&key);
@@ -218,23 +253,23 @@ pub(super) fn wait_controlled(
         result.map(|_| remaining as u64)
     };
     match read_lock_value(copy_in, context, address, size) {
-        Err(error) => return finish(Err(error)),
-        Ok(value) if value != expected => return finish(Ok(0)),
+        Err(error) => return cancel_finish(Err(error)),
+        Ok(value) if value != expected => return cancel_finish(Ok(0)),
         _ => {}
     }
-    let mut woken = slot.woken.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = slot.state.lock().unwrap_or_else(|error| error.into_inner());
     let deadline = match timeout_duration(frame, clock, context) {
         Ok(Some(duration)) => match Instant::now().checked_add(duration) {
             Some(deadline) => Some(deadline),
             None => {
-                drop(woken);
-                return finish(Err(EINVAL));
+                drop(state);
+                return cancel_finish(Err(EINVAL));
             }
         },
         Ok(None) => None,
         Err(error) => {
-            drop(woken);
-            return finish(Err(error));
+            drop(state);
+            return cancel_finish(Err(error));
         }
     };
     if let Some(control) = &control {
@@ -249,22 +284,26 @@ pub(super) fn wait_controlled(
             .as_ref()
             .is_some_and(|c| c.stopping.load(std::sync::atomic::Ordering::Acquire))
         {
-            drop(woken);
-            return finish(Err(4)); // EINTR: shutdown, not a synthetic wake.
+            drop(state);
+            return cancel_finish(Err(4)); // EINTR: shutdown, not a synthetic wake.
         }
-        if *woken {
-            drop(woken);
-            return finish(Ok(0));
+        if state.woken {
+            // Waker already detached this slot from the bucket and recorded
+            // the exact remaining waiter count under the shard lock — return
+            // immediately without a redundant second shard-lock round trip.
+            let remaining = state.remaining;
+            drop(state);
+            return Ok(remaining);
         }
         match deadline {
             None => {
                 if control.0.is_some() {
-                    woken = slot
+                    state = slot
                         .cond
-                        .wait_timeout(woken, Duration::from_millis(250))
+                        .wait_timeout(state, Duration::from_millis(250))
                         .unwrap_or_else(|error| error.into_inner())
                         .0;
-                    if !*woken
+                    if !state.woken
                         && (opcode == UL_UNFAIR_LOCK || opcode == UL_UNFAIR_LOCK64_SHARED)
                         && matches!(read_lock_value(copy_in, context, address, size), Ok(0))
                     {
@@ -275,26 +314,26 @@ pub(super) fn wait_controlled(
                                 "SimUlockLostWake: owner={owner} op=0x{operation:x} addr=0x{address:x} expected=0x{expected:x} now=0"
                             );
                         }
-                        drop(woken);
-                        return finish(Ok(0));
+                        drop(state);
+                        return cancel_finish(Ok(0));
                     }
                 } else {
-                    woken = slot
+                    state = slot
                         .cond
-                        .wait(woken)
+                        .wait(state)
                         .unwrap_or_else(|error| error.into_inner());
                 }
             }
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    drop(woken);
-                    return finish(Err(ETIMEDOUT));
+                    drop(state);
+                    return cancel_finish(Err(ETIMEDOUT));
                 }
                 let (guard, _) = slot
                     .cond
                     .wait_timeout(
-                        woken,
+                        state,
                         if control.0.is_some() {
                             (deadline - now).min(Duration::from_millis(250))
                         } else {
@@ -302,10 +341,15 @@ pub(super) fn wait_controlled(
                         },
                     )
                     .unwrap_or_else(|error| error.into_inner());
-                woken = guard;
+                state = guard;
             }
         }
     }
+}
+
+enum Detached {
+    One(Arc<Slot>, u64),
+    All(Vec<Arc<Slot>>),
 }
 
 pub(super) fn wake(owner: usize, frame: &TrapFrame) -> Result<u64, u32> {
@@ -334,28 +378,27 @@ pub(super) fn wake(owner: usize, frame: &TrapFrame) -> Result<u64, u32> {
         return Err(ESRCH);
     }
     let key = (owner, address);
-    // Phase 1: detach the target slots under the table lock only.
-    let detached = with_bucket(key, |table| -> Result<Vec<std::sync::Arc<Slot>>, u32> {
+    // Phase 1: detach the target slot(s) under the shard lock only (zero alloc
+    // for the common single-waiter wake).
+    let detached = with_bucket(key, |table| -> Result<Detached, u32> {
         let Some(list) = table.get_mut(&key) else {
             return Err(ENOENT);
         };
-        list.retain(|weak| weak.strong_count() > 0);
         if list.is_empty() {
             table.remove(&key);
             return Err(ENOENT);
         }
         if flags & ULF_WAKE_ALL != 0 {
-            let all: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
-            table.remove(&key);
-            Ok(all)
+            let drained = table.remove(&key).unwrap_or_default();
+            Ok(Detached::All(drained.into_iter().collect()))
         } else {
-            match list.first().and_then(Weak::upgrade) {
+            match list.pop_front() {
                 Some(slot) => {
-                    list.remove(0);
+                    let remaining = list.len() as u64;
                     if list.is_empty() {
                         table.remove(&key);
                     }
-                    Ok(vec![slot])
+                    Ok(Detached::One(slot, remaining))
                 }
                 None => {
                     table.remove(&key);
@@ -364,11 +407,27 @@ pub(super) fn wake(owner: usize, frame: &TrapFrame) -> Result<u64, u32> {
             }
         }
     })?;
-    // Phase 2: wake outside the table lock; waiters finish by touching the
-    // table, so locking in the other order here would deadlock.
-    for slot in &detached {
-        *slot.woken.lock().unwrap_or_else(|error| error.into_inner()) = true;
-        slot.cond.notify_all();
+    // Phase 2: wake outside the shard lock and drop the slot mutex before
+    // notifying so the waiter doesn't immediately re-block on the slot lock.
+    match detached {
+        Detached::One(slot, remaining) => {
+            {
+                let mut st = slot.state.lock().unwrap_or_else(|error| error.into_inner());
+                st.woken = true;
+                st.remaining = remaining;
+            }
+            slot.cond.notify_one();
+        }
+        Detached::All(slots) => {
+            for slot in slots {
+                {
+                    let mut st = slot.state.lock().unwrap_or_else(|error| error.into_inner());
+                    st.woken = true;
+                    st.remaining = 0;
+                }
+                slot.cond.notify_one();
+            }
+        }
     }
     Ok(0)
 }

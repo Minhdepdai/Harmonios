@@ -1,5 +1,6 @@
 #include "scene.h"
 #include "kit_bridges.h"
+#include "harmony_surface.h"
 #include "../vpm_simulator.h"
 #include <cmath>
 #include <ctime>
@@ -1403,67 +1404,722 @@ void *CreateAppleHidDeliveryManager(GuestSceneCalls &calls)
     return manager;
 }
 
+static std::atomic<uint64_t> gStandaloneHooksSessionKey {0};
 static std::atomic<void *> gStandaloneCachedInitCtx {nullptr};
+static std::atomic<void *> gStandaloneCachedDisplayCtx {nullptr};
+static std::atomic<void *> gStandaloneBundleIdStr {nullptr};
+static std::atomic<void *> gStandaloneProcessNameStr {nullptr};
+static std::atomic<void *> gStandaloneContentSizeLarge {nullptr};
+static std::atomic<uint64_t> gStandaloneOrigUisDispConfig {0};
+static std::atomic<uint64_t> gStandaloneOrigAppContentSize {0};
+static std::atomic<uint64_t> gStandaloneOrigScreenTraits {0};
+static std::atomic<uint64_t> gStandaloneOrigScreenCornerRadius {0};
+static std::atomic<uint64_t> gStandaloneOrigScreenScale {0};
+static std::atomic<uint64_t> gStandaloneOrigScreenNativeScale {0};
+static std::atomic<uint64_t> gStandaloneOrigFallbackTraits {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdBundleId {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdJobLabel {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdShortDesc {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdDesc {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsApp {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsEmbedded {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsExt {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsXpc {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsDaemon {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsIdIsAnon {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleIdentity {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandlePid {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleIsValid {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleName {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleIsApp {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleIsLifecycle {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleHost {0};
+static std::atomic<uint64_t> gStandaloneOrigRbsHandleAuditToken {0};
 std::atomic<void *> gStandaloneGuestDladdr {nullptr};
+std::atomic<void *> gStandaloneClassGetName {nullptr};
+
+static void *ResolveStandaloneBundleIdentifier(GuestSceneCalls &calls)
+{
+    if (void *cached = gStandaloneBundleIdStr.load(std::memory_order_acquire)) {
+        return cached;
+    }
+    void *bid = nullptr;
+    if (void *bundleCls = calls.getClass("NSBundle")) {
+        if (void *mainBundle = calls.callObject(bundleCls, "mainBundle")) {
+            bid = calls.callObject(mainBundle, "bundleIdentifier");
+        }
+    }
+    if (!bid) {
+        if (void *strCls = calls.getClass("NSString")) {
+            bid = calls.callObjects(strCls, "stringWithUTF8String:",
+                const_cast<char *>("com.harmonios.standalone"));
+        }
+    }
+    if (bid) {
+        calls.callObject(bid, "retain");
+        void *expected = nullptr;
+        if (!gStandaloneBundleIdStr.compare_exchange_strong(expected, bid, std::memory_order_acq_rel)) {
+            calls.callObject(bid, "release");
+            bid = expected;
+        }
+    }
+    return bid;
+}
+
+static void *ResolveStandaloneProcessName(GuestSceneCalls &calls)
+{
+    if (void *cached = gStandaloneProcessNameStr.load(std::memory_order_acquire)) {
+        return cached;
+    }
+    void *name = nullptr;
+    if (void *piCls = calls.getClass("NSProcessInfo")) {
+        if (void *pi = calls.callObject(piCls, "processInfo")) {
+            name = calls.callObject(pi, "processName");
+        }
+    }
+    if (!name) {
+        const auto &argv = CurrentSession().customArgv;
+        const char *fallback = "StandaloneApp";
+        if (!argv.empty() && !argv[0].empty()) {
+            const char *slash = std::strrchr(argv[0].c_str(), '/');
+            fallback = (slash && slash[1]) ? (slash + 1) : argv[0].c_str();
+        }
+        if (void *strCls = calls.getClass("NSString")) {
+            name = calls.callObjects(strCls, "stringWithUTF8String:", const_cast<char *>(fallback));
+        }
+    }
+    if (name) {
+        calls.callObject(name, "retain");
+        void *expected = nullptr;
+        if (!gStandaloneProcessNameStr.compare_exchange_strong(expected, name, std::memory_order_acq_rel)) {
+            calls.callObject(name, "release");
+            name = expected;
+        }
+    }
+    return name;
+}
+
+void *ResolveStandaloneContentSizeCategoryLarge(GuestSceneCalls &calls)
+{
+    if (void *cached = gStandaloneContentSizeLarge.load(std::memory_order_acquire)) {
+        return cached;
+    }
+    void *cat = nullptr;
+    using DlsymFn = void *(*)(void *, const char *);
+    if (const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"))) {
+        SyncCurrentGuestX18();
+        if (auto **sym = reinterpret_cast<void **>(
+                dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+                    "UIContentSizeCategoryLarge"))) {
+            cat = *sym;
+        }
+    }
+    if (!cat) {
+        if (void *strCls = calls.getClass("NSString")) {
+            cat = calls.callObjects(strCls, "stringWithUTF8String:",
+                const_cast<char *>("UICTContentSizeCategoryL"));
+        }
+    }
+    if (cat) {
+        calls.callObject(cat, "retain");
+        void *expected = nullptr;
+        if (!gStandaloneContentSizeLarge.compare_exchange_strong(expected, cat, std::memory_order_acq_rel)) {
+            calls.callObject(cat, "release");
+            cat = expected;
+        }
+    }
+    return cat;
+}
+
+static bool IsUnspecifiedContentSizeCategory(GuestSceneCalls &calls, void *cat)
+{
+    if (!cat) return true;
+    if (!calls.lookup(cat, "UTF8String")) return false;
+    const char *s = reinterpret_cast<const char *>(calls.callObject(cat, "UTF8String"));
+    if (!s || !s[0]) return true;
+    return std::strstr(s, "Unspecified") != nullptr;
+}
+
+static double StandaloneEffectiveDisplayScale()
+{
+    uint32_t pw = 0, ph = 0;
+    (void)hm_harmony_surface_get_geometry(&pw, &ph);
+    auto &session = CurrentSession();
+    return ResolveGuestDisplayScale(
+        activeProcess ? activeProcess : session.g_activeProcess, pw, 3.0);
+}
+
+void *BuildCompleteStandaloneTraitCollection(GuestSceneCalls &calls, void *baseTraits)
+{
+    static thread_local bool inBuild = false;
+    if (inBuild) return baseTraits;
+    void *tcCls = calls.getClass("UITraitCollection");
+    if (!tcCls) return baseTraits;
+
+    auto readInt = [&](void *obj, const char *selName, int64_t defVal) -> int64_t {
+        if (!obj) return defVal;
+        void *imp = calls.lookup(obj, selName);
+        if (!imp) return defVal;
+        SyncCurrentGuestX18();
+        return reinterpret_cast<int64_t (*)(void *, void *)>(imp)(obj, calls.selector(selName));
+    };
+    auto readDouble = [&](void *obj, const char *selName, double defVal) -> double {
+        if (!obj) return defVal;
+        void *imp = calls.lookup(obj, selName);
+        if (!imp) return defVal;
+        SyncCurrentGuestX18();
+        return reinterpret_cast<double (*)(void *, void *)>(imp)(obj, calls.selector(selName));
+    };
+
+    if (baseTraits) {
+        const int64_t idiom = readInt(baseTraits, "userInterfaceIdiom", -1);
+        const int64_t style = readInt(baseTraits, "userInterfaceStyle", 0);
+        const double scale = readDouble(baseTraits, "displayScale", 0.0);
+        const int64_t gamut = readInt(baseTraits, "displayGamut", -1);
+        const int64_t hSize = readInt(baseTraits, "horizontalSizeClass", 0);
+        const int64_t vSize = readInt(baseTraits, "verticalSizeClass", 0);
+        const int64_t level = readInt(baseTraits, "userInterfaceLevel", -1);
+        const int64_t contrast = readInt(baseTraits, "accessibilityContrast", -1);
+        const int64_t legibility = readInt(baseTraits, "legibilityWeight", -1);
+        const int64_t activeApp = readInt(baseTraits, "activeAppearance", -1);
+        void *cat = calls.lookup(baseTraits, "preferredContentSizeCategory")
+            ? calls.callObject(baseTraits, "preferredContentSizeCategory")
+            : nullptr;
+        if (idiom >= 0 && style > 0 && std::isfinite(scale) && scale > 0.5 &&
+            gamut >= 0 && hSize > 0 && vSize > 0 && level >= 0 &&
+            contrast >= 0 && legibility >= 0 && activeApp >= 0 &&
+            !IsUnspecifiedContentSizeCategory(calls, cat)) {
+            return baseTraits;
+        }
+    }
+
+    inBuild = true;
+    void *result = baseTraits;
+    auto &session = CurrentSession();
+    const int32_t rawStyle = session.interfaceStyle.load(std::memory_order_acquire);
+    const int64_t effStyle = rawStyle > 0 ? static_cast<int64_t>(rawStyle) : 1; // Light default
+    const double effScale = StandaloneEffectiveDisplayScale();
+    uint32_t pw = 0, ph = 0;
+    const bool landscape = hm_harmony_surface_get_geometry(&pw, &ph) && pw > ph;
+    const int64_t hSize = landscape ? 2 : 1; // Regular / Compact
+    const int64_t vSize = landscape ? 1 : 2; // Compact / Regular
+
+    std::vector<void *> parts;
+    parts.reserve(14);
+    auto addIntTrait = [&](const char *selName, int64_t val) {
+        if (void *imp = calls.lookup(tcCls, selName)) {
+            SyncCurrentGuestX18();
+            if (void *t = reinterpret_cast<void *(*)(void *, void *, int64_t)>(imp)(
+                    tcCls, calls.selector(selName), val)) {
+                parts.push_back(t);
+            }
+        }
+    };
+    auto addDoubleTrait = [&](const char *selName, double val) {
+        if (void *imp = calls.lookup(tcCls, selName)) {
+            SyncCurrentGuestX18();
+            if (void *t = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(
+                    tcCls, calls.selector(selName), val)) {
+                parts.push_back(t);
+            }
+        }
+    };
+    addIntTrait("traitCollectionWithUserInterfaceIdiom:", 0 /* Phone */);
+    addIntTrait("traitCollectionWithUserInterfaceStyle:", effStyle);
+    addDoubleTrait("traitCollectionWithDisplayScale:", effScale);
+    addIntTrait("traitCollectionWithDisplayGamut:", 1 /* P3 */);
+    addIntTrait("traitCollectionWithHorizontalSizeClass:", hSize);
+    addIntTrait("traitCollectionWithVerticalSizeClass:", vSize);
+    addIntTrait("traitCollectionWithUserInterfaceLevel:", 0 /* Base */);
+    addIntTrait("traitCollectionWithAccessibilityContrast:", 0 /* Normal */);
+    addIntTrait("traitCollectionWithLegibilityWeight:", 0 /* Regular */);
+    addIntTrait("traitCollectionWithActiveAppearance:", 1 /* Active */);
+    addIntTrait("traitCollectionWithLayoutDirection:", 0 /* LTR */);
+    addIntTrait("traitCollectionWithForceTouchCapability:", 1 /* Unavailable */);
+    if (void *largeCat = ResolveStandaloneContentSizeCategoryLarge(calls)) {
+        if (void *t = calls.callObjects(tcCls, "traitCollectionWithPreferredContentSizeCategory:", largeCat)) {
+            parts.push_back(t);
+        }
+    }
+    // Append baseTraits LAST so any explicit trait already set on baseTraits
+    // overrides our defaults while all Unspecified traits inherit real iOS defaults.
+    if (baseTraits) {
+        parts.push_back(baseTraits);
+    }
+    if (!parts.empty()) {
+        if (void *arrCls = calls.getClass("NSArray")) {
+            if (void *arr = calls.callObjects(arrCls, "arrayWithObjects:count:",
+                    parts.data(), reinterpret_cast<void *>(parts.size()))) {
+                if (void *merged = calls.callObjects(tcCls, "traitCollectionWithTraitsFromCollections:", arr)) {
+                    result = merged;
+                }
+            }
+        }
+    }
+    inBuild = false;
+    return result;
+}
+
+void UpdateStandaloneInitContextDisplay(GuestSceneCalls &calls, void *displayConfig)
+{
+    auto &session = CurrentSession();
+    if (!displayConfig || session.fullSimulatorProcess.load(std::memory_order_acquire) ||
+        hm_vpm_simulator_active()) {
+        return;
+    }
+    if (session.cachedHostDisplayConfig.load(std::memory_order_acquire) == 0) {
+        calls.callObject(displayConfig, "retain");
+        uint64_t expected = 0;
+        if (!session.cachedHostDisplayConfig.compare_exchange_strong(
+                expected, reinterpret_cast<uint64_t>(displayConfig), std::memory_order_acq_rel)) {
+            calls.callObject(displayConfig, "release");
+        }
+    }
+    void *dispCtx = gStandaloneCachedDisplayCtx.load(std::memory_order_acquire);
+    void *initCtx = gStandaloneCachedInitCtx.load(std::memory_order_acquire);
+    if (dispCtx && calls.lookup(dispCtx, "setDisplayConfiguration:")) {
+        sigjmp_buf updJump;
+        auto *prevProbe = activeProbe;
+        if (sigsetjmp(updJump, 1) == 0) {
+            activeProbe = &updJump;
+            calls.callObjects(dispCtx, "setDisplayConfiguration:", displayConfig);
+            if (initCtx && calls.lookup(initCtx, "setDisplayContext:")) {
+                calls.callObjects(initCtx, "setDisplayContext:", dispCtx);
+            }
+            activeProbe = prevProbe;
+        } else {
+            activeProbe = prevProbe;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "[TUNE] UpdateStandaloneInitContextDisplay faulted; keeping cached fallback");
+        }
+    }
+}
 
 static void *BuildStandaloneApplicationInitializationContext(GuestSceneCalls &calls)
 {
-    void *ctxClass = calls.getClass("UISApplicationInitializationContext");
+    void *ctxClass = calls.getClass("UISMutableApplicationInitializationContext");
+    if (!ctxClass) ctxClass = calls.getClass("UISApplicationInitializationContext");
     if (!ctxClass) return nullptr;
     void *baseCtx = calls.callObject(calls.callObject(ctxClass, "alloc"), "init");
+    void *dispCtx = nullptr;
+    void *devCtx = nullptr;
+    void *volatile hostDisplay = nullptr;
+    void *sceneToken = nullptr;
     if (baseCtx) {
         calls.callObject(baseCtx, "retain");
-        // Publish baseCtx before touching UISDisplayContext/UISDeviceContext so
-        // any re-entrant +initialize lookup returns immediately without looping.
+        // Publish baseCtx before populating display/device contexts so any
+        // re-entrant lookup returns immediately without recursing into
+        // _UIApplicationConfigurationLoader.
         if (!gStandaloneCachedInitCtx.load(std::memory_order_acquire)) {
             gStandaloneCachedInitCtx.store(baseCtx, std::memory_order_release);
         }
-    }
-    void *displayCtxCls = calls.getClass("UISDisplayContext");
-    void *deviceCtxCls = calls.getClass("UISDeviceContext");
-    void *displayCtx = (displayCtxCls && calls.lookup(displayCtxCls, "defaultContext"))
-        ? calls.callObject(displayCtxCls, "defaultContext") : nullptr;
-    void *deviceCtx = (deviceCtxCls && calls.lookup(deviceCtxCls, "defaultContext"))
-        ? calls.callObject(deviceCtxCls, "defaultContext") : nullptr;
-    void *mutableCtx = nullptr;
-    if (baseCtx && (displayCtx || deviceCtx) && calls.lookup(baseCtx, "mutableCopy")) {
-        mutableCtx = calls.callObject(baseCtx, "mutableCopy");
-    } else if (void *mutCls = calls.getClass("UISMutableApplicationInitializationContext")) {
-        if (displayCtx || deviceCtx) {
-            mutableCtx = calls.callObject(calls.callObject(mutCls, "alloc"), "init");
+
+        // Never call +[UISDisplayContext defaultContext], +[UISDeviceContext defaultContext],
+        // or +[FBSSceneIdentityToken tokenWithStringRepresentation:] here (they assert/SIGTRAP
+        // in standalone mode without backboardd/FrontBoard). Allocate mutable contexts directly
+        // and populate only selectors verified via calls.lookup(...).
+        if (void *mutDispCls = calls.getClass("UISMutableDisplayContext")) {
+            dispCtx = calls.callObject(calls.callObject(mutDispCls, "alloc"), "init");
         }
-    }
-    if (mutableCtx) {
-        if (displayCtx && calls.lookup(mutableCtx, "setDisplayContext:")) {
-            calls.callObjects(mutableCtx, "setDisplayContext:", displayCtx);
+        if (dispCtx) {
+            calls.callObject(dispCtx, "retain");
+            gStandaloneCachedDisplayCtx.store(dispCtx, std::memory_order_release);
+            sigjmp_buf dispJump;
+            auto *prevDispProbe = activeProbe;
+            if (sigsetjmp(dispJump, 1) == 0) {
+                activeProbe = &dispJump;
+                auto &session = CurrentSession();
+                // Do NOT call EnsureCachedHostDisplayConfiguration(calls) here:
+                // at pre-UI init it enters CADisplay/FrontBoard before BKSDisplayServices
+                // is ready, faults at libdispatch (cache+0x2f73d2b8), and siglongjmps out
+                // while holding an os_unfair_lock (0x203), deadlocking UIKit 500ms later.
+                // If cachedHostDisplayConfig is already populated, attach it lock-free.
+                if (uint64_t cachedDisp = session.cachedHostDisplayConfig.load(std::memory_order_acquire)) {
+                    hostDisplay = reinterpret_cast<void *>(cachedDisp);
+                    if (calls.lookup(dispCtx, "setDisplayConfiguration:")) {
+                        calls.callObjects(dispCtx, "setDisplayConfiguration:", hostDisplay);
+                    }
+                }
+                if (calls.lookup(dispCtx, "setDisplayEdgeInfo:")) {
+                    void *edgeCls = calls.getClass("UISApplicationSupportDisplayEdgeInfo");
+                    void *wrapCls = calls.getClass("UISApplicationSupportDisplayEdgeInsetsWrapper");
+                    void *edgeInfo = edgeCls ? calls.callObject(calls.callObject(edgeCls, "alloc"), "init") : nullptr;
+                    if (edgeInfo) {
+                        const double safeTop = session.g_safeTop.load(std::memory_order_acquire);
+                        const double safeLeft = session.g_safeLeft.load(std::memory_order_acquire);
+                        const double safeBottom = session.g_safeBottom.load(std::memory_order_acquire);
+                        const double safeRight = session.g_safeRight.load(std::memory_order_acquire);
+                        void *wrapper = nullptr;
+                        if (wrapCls) {
+                            void *wAlloc = calls.callObject(wrapCls, "alloc");
+                            if (wAlloc) {
+                                if (void *initImp = calls.lookup(wAlloc, "initWithTop:left:bottom:right:")) {
+                                    using InitEdgesFn = void *(*)(void *, void *, double, double, double, double);
+                                    SyncCurrentGuestX18();
+                                    wrapper = reinterpret_cast<InitEdgesFn>(initImp)(
+                                        wAlloc, calls.selector("initWithTop:left:bottom:right:"),
+                                        safeTop, safeLeft, safeBottom, safeRight);
+                                } else {
+                                    calls.callObject(wAlloc, "release");
+                                }
+                            }
+                        }
+                        if (wrapper) {
+                            if (calls.lookup(edgeInfo, "setSafeAreaInsetsPortrait:")) {
+                                calls.callObjects(edgeInfo, "setSafeAreaInsetsPortrait:", wrapper);
+                            }
+                            if (calls.lookup(edgeInfo, "setPeripheryInsets:")) {
+                                calls.callObjects(edgeInfo, "setPeripheryInsets:", wrapper);
+                            }
+                            if (calls.lookup(edgeInfo, "setSafeAreaInsetsLandscapeLeft:")) {
+                                calls.callObjects(edgeInfo, "setSafeAreaInsetsLandscapeLeft:", wrapper);
+                            }
+                            if (calls.lookup(edgeInfo, "setSafeAreaInsetsLandscapeRight:")) {
+                                calls.callObjects(edgeInfo, "setSafeAreaInsetsLandscapeRight:", wrapper);
+                            }
+                            calls.callObject(wrapper, "release");
+                        }
+                        if (void *numCls = calls.getClass("NSNumber")) {
+                            if (void *numImp = calls.lookup(numCls, "numberWithDouble:")) {
+                                using NumDblFn = void *(*)(void *, void *, double);
+                                if (calls.lookup(edgeInfo, "setStatusBarHeight:")) {
+                                    SyncCurrentGuestX18();
+                                    void *n = reinterpret_cast<NumDblFn>(numImp)(
+                                        numCls, calls.selector("numberWithDouble:"), safeTop);
+                                    if (n) calls.callObjects(edgeInfo, "setStatusBarHeight:", n);
+                                }
+                                if (calls.lookup(edgeInfo, "setHomeAffordanceOverlayAllowance:")) {
+                                    SyncCurrentGuestX18();
+                                    void *n = reinterpret_cast<NumDblFn>(numImp)(
+                                        numCls, calls.selector("numberWithDouble:"), safeBottom);
+                                    if (n) calls.callObjects(edgeInfo, "setHomeAffordanceOverlayAllowance:", n);
+                                }
+                            }
+                        }
+                        calls.callObjects(dispCtx, "setDisplayEdgeInfo:", edgeInfo);
+                        calls.callObject(edgeInfo, "release");
+                    }
+                }
+                using SetUInt = void (*)(void *, void *, uint64_t);
+                if (auto imp = calls.lookup(dispCtx, "setArtworkSubtype:")) {
+                    void *sel = calls.selector("setArtworkSubtype:");
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<SetUInt>(imp)(dispCtx, sel, 2622ULL);
+                }
+                if (auto imp = calls.lookup(dispCtx, "setUserInterfaceStyle:")) {
+                    const int32_t rawStyle = session.interfaceStyle.load(std::memory_order_acquire);
+                    const uint64_t style = rawStyle > 0 ? static_cast<uint64_t>(rawStyle) : 1ULL;
+                    void *sel = calls.selector("setUserInterfaceStyle:");
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<SetUInt>(imp)(dispCtx, sel, style);
+                }
+                activeProbe = prevDispProbe;
+            } else {
+                activeProbe = prevDispProbe;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_uis_display_ctx populate faulted; keeping partial context");
+            }
+            if (calls.lookup(baseCtx, "setDisplayContext:")) {
+                calls.callObjects(baseCtx, "setDisplayContext:", dispCtx);
+            }
         }
-        if (deviceCtx && calls.lookup(mutableCtx, "setDeviceContext:")) {
-            calls.callObjects(mutableCtx, "setDeviceContext:", deviceCtx);
+
+        if (void *mutDevCls = calls.getClass("UISMutableDeviceContext")) {
+            devCtx = calls.callObject(calls.callObject(mutDevCls, "alloc"), "init");
         }
-        calls.callObject(mutableCtx, "retain");
-        gStandaloneCachedInitCtx.store(mutableCtx, std::memory_order_release);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "[TUNE] standalone_uis_init_ctx ctx=%{public}p display=%{public}p device=%{public}p",
-            mutableCtx, displayCtx, deviceCtx);
-        return mutableCtx;
+        if (devCtx) {
+            sigjmp_buf devJump;
+            auto *prevProbe = activeProbe;
+            if (sigsetjmp(devJump, 1) == 0) {
+                activeProbe = &devJump;
+                using SetInt = void (*)(void *, void *, int64_t);
+                if (auto imp = calls.lookup(devCtx, "setUserInterfaceIdiom:")) {
+                    void *sel = calls.selector("setUserInterfaceIdiom:");
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<SetInt>(imp)(devCtx, sel, 0 /* UIUserInterfaceIdiomPhone */);
+                } else if (auto imp = calls.lookup(devCtx, "setDeviceClass:")) {
+                    void *sel = calls.selector("setDeviceClass:");
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<SetInt>(imp)(devCtx, sel, 0 /* UIUserInterfaceIdiomPhone */);
+                }
+                if (calls.lookup(devCtx, "setDeviceInfoValue:forKey:")) {
+                    using DlsymFn = void *(*)(void *, const char *);
+                    const auto dlsymFn = reinterpret_cast<DlsymFn>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                    void *strCls = calls.getClass("NSString");
+                    void *numCls = calls.getClass("NSNumber");
+                    auto resolveKey = [&](const char *symName, const char *fallbackName) -> void * {
+                        void *key = nullptr;
+                        if (dlsymFn && symName) {
+                            SyncCurrentGuestX18();
+                            if (auto **sym = reinterpret_cast<void **>(
+                                    dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), symName))) {
+                                key = *sym;
+                            }
+                        }
+                        if (!key && strCls && fallbackName) {
+                            key = calls.callObjects(strCls, "stringWithUTF8String:",
+                                const_cast<char *>(fallbackName));
+                        }
+                        return key;
+                    };
+                    auto setIntInfo = [&](const char *symName, const char *fallbackName, int64_t intVal) {
+                        void *key = resolveKey(symName, fallbackName);
+                        void *val = numCls ? calls.callObjects(numCls, "numberWithInteger:",
+                            reinterpret_cast<void *>(static_cast<intptr_t>(intVal))) : nullptr;
+                        if (key && val) {
+                            calls.callObjects(devCtx, "setDeviceInfoValue:forKey:", val, key);
+                        }
+                    };
+                    auto setDoubleInfo = [&](const char *symName, const char *fallbackName, double dblVal) {
+                        void *key = resolveKey(symName, fallbackName);
+                        void *val = nullptr;
+                        if (numCls) {
+                            if (void *imp = calls.lookup(numCls, "numberWithDouble:")) {
+                                SyncCurrentGuestX18();
+                                val = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(
+                                    numCls, calls.selector("numberWithDouble:"), dblVal);
+                            }
+                        }
+                        if (key && val) {
+                            calls.callObjects(devCtx, "setDeviceInfoValue:forKey:", val, key);
+                        }
+                    };
+                    // Match modern iPhone (Face ID / Dynamic Island) device traits required by
+                    // iOS 26/27 Solarium floating TabBar and concentric glass corner radii.
+                    setIntInfo("UISDeviceContextDeviceClassKey", "device-class", 0 /* Phone */);
+                    setIntInfo("UISDeviceContextHomeButtonTypeKey", "home-button-type", 2 /* None / Face ID */);
+                    setDoubleInfo("UISDeviceContextDeviceCornerRadiusKey", "device-corner-radius", 55.0);
+                    setIntInfo("UISDeviceContextDeviceCornerRadiusContinuousKey", "device-corner-radius-continuous", 1);
+                }
+                activeProbe = prevProbe;
+            } else {
+                activeProbe = prevProbe;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_uis_device_ctx populate faulted; keeping partial context");
+            }
+            if (calls.lookup(baseCtx, "setDeviceContext:")) {
+                calls.callObjects(baseCtx, "setDeviceContext:", devCtx);
+            }
+        }
+
+        if (calls.lookup(baseCtx, "defaultSceneToken")) {
+            sceneToken = calls.callObject(baseCtx, "defaultSceneToken");
+        }
+
+        gStandaloneCachedInitCtx.store(baseCtx, std::memory_order_release);
     }
+    void *loggedHostDisplay = hostDisplay;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-        "[TUNE] standalone_uis_init_ctx ctx=%{public}p", baseCtx);
+        "[TUNE] standalone_uis_init_ctx ctx=%{public}p display=%{public}p hostDisp=%{public}p device=%{public}p token=%{public}p",
+        baseCtx, dispCtx, loggedHostDisplay, devCtx, sceneToken);
     return baseCtx;
 }
 
-static uintptr_t StandaloneBeginBackgroundTask(void *, void *, void *)
+namespace {
+struct StandaloneBgTaskBlockLiteral {
+    void *isa;
+    int32_t flags;
+    int32_t reserved;
+    void *invoke;
+    void *descriptor;
+};
+
+struct StandaloneBgTaskEntry {
+    uintptr_t id = 0;
+    uint64_t sessionKey = 0;
+    uint64_t deadlineNs = 0;
+    void *expirationBlock = nullptr;
+    std::string name;
+};
+
+constexpr uint64_t kStandaloneBgTaskTimeoutNs = 25ULL * 1000000000ULL; // ~25s bounded timer
+std::mutex gStandaloneBgTaskMutex;
+std::unordered_map<uintptr_t, StandaloneBgTaskEntry> gStandaloneBgTasks;
+std::atomic<uintptr_t> gStandaloneNextBgTaskId {1};
+std::atomic<uint32_t> gStandaloneActiveBgTaskCount {0};
+
+uint64_t StandaloneBgMonotonicNowNs()
 {
-    return 1;
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
-static uintptr_t StandaloneBeginBackgroundTaskNamed(void *, void *, void *, void *)
+void *StandaloneBgCopyBlock(void *block)
 {
-    return 1;
+    if (!block) return nullptr;
+    using DlsymFn = void *(*)(void *, const char *);
+    using CopyFn = void *(*)(const void *);
+    const uint64_t dlsymAddr = GuestObjcRuntimeSymbol("_dlsym");
+    if (!dlsymAddr) return block;
+    SyncCurrentGuestX18();
+    void *sym = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0))(
+        reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_Block_copy");
+    if (!sym) return block;
+    const auto fn = reinterpret_cast<CopyFn>(hm_pac_sign_pointer(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym)), 0, 0));
+    SyncCurrentGuestX18();
+    return fn(block);
 }
 
-static void StandaloneEndBackgroundTask(void *, void *, uintptr_t)
+void StandaloneBgReleaseBlock(void *block)
 {
+    if (!block) return;
+    using DlsymFn = void *(*)(void *, const char *);
+    using ReleaseFn = void (*)(const void *);
+    const uint64_t dlsymAddr = GuestObjcRuntimeSymbol("_dlsym");
+    if (!dlsymAddr) return;
+    SyncCurrentGuestX18();
+    void *sym = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0))(
+        reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_Block_release");
+    if (!sym) return;
+    const auto fn = reinterpret_cast<ReleaseFn>(hm_pac_sign_pointer(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym)), 0, 0));
+    SyncCurrentGuestX18();
+    fn(block);
+}
+
+uintptr_t RegisterStandaloneBgTask(void *nameObj, void *expirationHandler)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    const uint64_t sessionKey = session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    std::string taskName;
+    if (nameObj) {
+        GuestSceneCalls calls;
+        const char *utf8 = reinterpret_cast<const char *>(calls.callObject(nameObj, "UTF8String"));
+        if (utf8) taskName = utf8;
+    }
+    const uintptr_t taskId = gStandaloneNextBgTaskId.fetch_add(1, std::memory_order_relaxed);
+    void *copiedBlock = expirationHandler ? StandaloneBgCopyBlock(expirationHandler) : nullptr;
+    StandaloneBgTaskEntry entry;
+    entry.id = taskId;
+    entry.sessionKey = sessionKey;
+    entry.deadlineNs = StandaloneBgMonotonicNowNs() + kStandaloneBgTaskTimeoutNs;
+    entry.expirationBlock = copiedBlock;
+    entry.name = std::move(taskName);
+    const std::string loggedName = entry.name;
+    {
+        std::lock_guard<std::mutex> lock(gStandaloneBgTaskMutex);
+        // Bound total tracked tasks per process to avoid unbounded growth from leaky apps.
+        if (gStandaloneBgTasks.size() >= 64) {
+            auto oldest = gStandaloneBgTasks.begin();
+            for (auto it = gStandaloneBgTasks.begin(); it != gStandaloneBgTasks.end(); ++it) {
+                if (it->second.deadlineNs < oldest->second.deadlineNs) oldest = it;
+            }
+            void *staleBlock = oldest->second.expirationBlock;
+            const bool sameSession = (oldest->second.sessionKey == sessionKey);
+            gStandaloneBgTasks.erase(oldest);
+            if (staleBlock && sameSession) StandaloneBgReleaseBlock(staleBlock);
+        }
+        gStandaloneBgTasks.emplace(taskId, std::move(entry));
+        gStandaloneActiveBgTaskCount.store(static_cast<uint32_t>(gStandaloneBgTasks.size()),
+            std::memory_order_release);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "StandaloneBeginBackgroundTask id=%{public}lu name=%{public}s hasHandler=%{public}d timeout=25s",
+        static_cast<unsigned long>(taskId),
+        loggedName.empty() ? "<unnamed>" : loggedName.c_str(),
+        copiedBlock ? 1 : 0);
+    return taskId;
+}
+} // namespace
+
+void PumpStandaloneBackgroundTasks()
+{
+    if (gStandaloneActiveBgTaskCount.load(std::memory_order_acquire) == 0) return;
+    auto &session = CurrentSession();
+    if (session.fullSimulatorProcess.load(std::memory_order_acquire)) return;
+    const uint64_t sessionKey = session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    if (!sessionKey) return;
+    const uint64_t nowNs = StandaloneBgMonotonicNowNs();
+    std::vector<StandaloneBgTaskEntry> expired;
+    {
+        std::lock_guard<std::mutex> lock(gStandaloneBgTaskMutex);
+        for (auto it = gStandaloneBgTasks.begin(); it != gStandaloneBgTasks.end(); ) {
+            if (it->second.sessionKey == sessionKey && nowNs >= it->second.deadlineNs) {
+                expired.push_back(std::move(it->second));
+                it = gStandaloneBgTasks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        gStandaloneActiveBgTaskCount.store(static_cast<uint32_t>(gStandaloneBgTasks.size()),
+            std::memory_order_release);
+    }
+    for (auto &task : expired) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "StandaloneBackgroundTask expired id=%{public}lu name=%{public}s invokingHandler=%{public}d",
+            static_cast<unsigned long>(task.id), task.name.c_str(), task.expirationBlock ? 1 : 0);
+        if (task.expirationBlock) {
+            auto *lit = reinterpret_cast<StandaloneBgTaskBlockLiteral *>(task.expirationBlock);
+            const uint64_t rawInvoke = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+            if (rawInvoke) {
+                using BlockInvokeFn = void (*)(void *);
+                const auto invokeFn = reinterpret_cast<BlockInvokeFn>(hm_pac_sign_pointer(rawInvoke, 0, 0));
+                SyncCurrentGuestX18();
+                invokeFn(task.expirationBlock);
+            }
+            StandaloneBgReleaseBlock(task.expirationBlock);
+        }
+    }
+}
+
+static uintptr_t StandaloneBeginBackgroundTask(void *, void *, void *expirationHandler)
+{
+    return RegisterStandaloneBgTask(nullptr, expirationHandler);
+}
+
+static uintptr_t StandaloneBeginBackgroundTaskNamed(void *, void *, void *nameObj, void *expirationHandler)
+{
+    return RegisterStandaloneBgTask(nameObj, expirationHandler);
+}
+
+static void StandaloneEndBackgroundTask(void *, void *, uintptr_t taskId)
+{
+    if (taskId == 0) return;
+    GuestX18Guard x18Guard;
+    void *blockToRelease = nullptr;
+    bool sameSession = false;
+    const auto &session = CurrentSession();
+    const uint64_t sessionKey = session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    {
+        std::lock_guard<std::mutex> lock(gStandaloneBgTaskMutex);
+        auto it = gStandaloneBgTasks.find(taskId);
+        if (it != gStandaloneBgTasks.end()) {
+            blockToRelease = it->second.expirationBlock;
+            sameSession = (it->second.sessionKey == sessionKey);
+            gStandaloneBgTasks.erase(it);
+            gStandaloneActiveBgTaskCount.store(static_cast<uint32_t>(gStandaloneBgTasks.size()),
+                std::memory_order_release);
+        }
+    }
+    if (blockToRelease && sameSession) {
+        StandaloneBgReleaseBlock(blockToRelease);
+    }
+}
+
+static double StandaloneBackgroundTimeRemaining(void *, void *)
+{
+    if (gStandaloneActiveBgTaskCount.load(std::memory_order_acquire) == 0) {
+        return 25.0;
+    }
+    const auto &session = CurrentSession();
+    const uint64_t sessionKey = session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    const uint64_t nowNs = StandaloneBgMonotonicNowNs();
+    uint64_t earliestDeadline = 0;
+    {
+        std::lock_guard<std::mutex> lock(gStandaloneBgTaskMutex);
+        for (const auto &[id, entry] : gStandaloneBgTasks) {
+            if (entry.sessionKey != sessionKey) continue;
+            if (earliestDeadline == 0 || entry.deadlineNs < earliestDeadline) {
+                earliestDeadline = entry.deadlineNs;
+            }
+        }
+    }
+    if (earliestDeadline == 0) return 25.0;
+    if (earliestDeadline <= nowNs) return 0.0;
+    return static_cast<double>(earliestDeadline - nowNs) / 1e9;
 }
 
 static bool StandaloneRbsAcquireWithError(void *, void *, void *)
@@ -1483,9 +2139,104 @@ static void StandaloneRbsInvalidate(void *, void *)
 static std::atomic<void *> gStandaloneProcessIdentity {nullptr};
 static std::atomic<void *> gStandaloneProcessHandle {nullptr};
 
-static bool StandaloneRbsHandleIsValid(void *, void *)
+static void *StandaloneUisDisplayContextDisplayConfig(void *self, void *sel)
 {
-    return true;
+    const uint64_t origAddr = gStandaloneOrigUisDispConfig.load(std::memory_order_acquire);
+    void *res = nullptr;
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    if (res) return res;
+    if (uint64_t cached = CurrentSession().cachedHostDisplayConfig.load(std::memory_order_acquire)) {
+        return reinterpret_cast<void *>(cached);
+    }
+    return nullptr;
+}
+
+static void *StandaloneAppPreferredContentSizeCategory(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigAppContentSize.load(std::memory_order_acquire);
+    void *res = nullptr;
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    GuestSceneCalls calls;
+    if (res && !IsUnspecifiedContentSizeCategory(calls, res)) {
+        return res;
+    }
+    return ResolveStandaloneContentSizeCategoryLarge(calls);
+}
+
+static void *StandaloneScreenTraitCollection(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigScreenTraits.load(std::memory_order_acquire);
+    void *res = nullptr;
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    GuestSceneCalls calls;
+    return BuildCompleteStandaloneTraitCollection(calls, res);
+}
+
+static double StandaloneScreenDisplayCornerRadius(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigScreenCornerRadius.load(std::memory_order_acquire);
+    double r = 0.0;
+    if (origAddr) {
+        using OrigFn = double (*)(void *, void *);
+        SyncCurrentGuestX18();
+        r = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    return (std::isfinite(r) && r > 0.0) ? r : 55.0;
+}
+
+static double StandaloneScreenScale(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigScreenScale.load(std::memory_order_acquire);
+    double sc = 0.0;
+    if (origAddr) {
+        using OrigFn = double (*)(void *, void *);
+        SyncCurrentGuestX18();
+        sc = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    return (std::isfinite(sc) && sc > 0.5) ? sc : StandaloneEffectiveDisplayScale();
+}
+
+static double StandaloneScreenNativeScale(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigScreenNativeScale.load(std::memory_order_acquire);
+    double sc = 0.0;
+    if (origAddr) {
+        using OrigFn = double (*)(void *, void *);
+        SyncCurrentGuestX18();
+        sc = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    return (std::isfinite(sc) && sc > 0.5) ? sc : StandaloneEffectiveDisplayScale();
+}
+
+static void *StandaloneFallbackTraitCollection(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    const uint64_t origAddr = gStandaloneOrigFallbackTraits.load(std::memory_order_acquire);
+    void *res = nullptr;
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, sel);
+    }
+    GuestSceneCalls calls;
+    return BuildCompleteStandaloneTraitCollection(calls, res);
 }
 
 static void *StandaloneRbsSharedInstance(void *, void *)
@@ -1498,19 +2249,226 @@ static void *StandaloneRbsIdentityOfCurrentProcess(void *, void *)
     return gStandaloneProcessIdentity.load(std::memory_order_acquire);
 }
 
+static void *StandaloneRbsIdBundleId(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) {
+        GuestSceneCalls calls;
+        return ResolveStandaloneBundleIdentifier(calls);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsIdBundleId.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+static void *StandaloneRbsIdJobLabel(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) {
+        GuestSceneCalls calls;
+        return ResolveStandaloneBundleIdentifier(calls);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsIdJobLabel.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+static void *StandaloneRbsIdShortDesc(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) {
+        GuestSceneCalls calls;
+        return ResolveStandaloneBundleIdentifier(calls);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsIdShortDesc.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+static void *StandaloneRbsIdDesc(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) {
+        GuestSceneCalls calls;
+        return ResolveStandaloneBundleIdentifier(calls);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsIdDesc.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+static bool StandaloneRbsIdIsApp(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return true;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsApp.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsIdIsEmbedded(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return true;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsEmbedded.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsIdIsExt(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return false;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsExt.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsIdIsXpc(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return false;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsXpc.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsIdIsDaemon(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return false;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsDaemon.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsIdIsAnon(void *self, void *sel)
+{
+    if (self == gStandaloneProcessIdentity.load(std::memory_order_acquire)) return false;
+    if (const uint64_t orig = gStandaloneOrigRbsIdIsAnon.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
 static void *StandaloneRbsCurrentProcess(void *, void *)
 {
     return gStandaloneProcessHandle.load(std::memory_order_acquire);
 }
 
-static void *StandaloneRbsHandleIdentity(void *, void *)
+static void *StandaloneRbsHandleIdentity(void *self, void *sel)
 {
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) {
+        return gStandaloneProcessIdentity.load(std::memory_order_acquire);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsHandleIdentity.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
     return gStandaloneProcessIdentity.load(std::memory_order_acquire);
 }
 
-static int StandaloneRbsHandlePid(void *, void *)
+static int StandaloneRbsHandlePid(void *self, void *sel)
 {
-    return 1000;
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) {
+        const uint64_t pid = CurrentSession().logicalPid;
+        return pid ? static_cast<int>(pid) : 1000;
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsHandlePid.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<int (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    const uint64_t pid = CurrentSession().logicalPid;
+    return pid ? static_cast<int>(pid) : 1000;
+}
+
+static bool StandaloneRbsHandleIsValid(void *self, void *sel)
+{
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsHandleIsValid.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return true;
+}
+
+static void *StandaloneRbsHandleName(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) {
+        GuestSceneCalls calls;
+        return ResolveStandaloneProcessName(calls);
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsHandleName.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+static bool StandaloneRbsHandleIsApp(void *self, void *sel)
+{
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) return true;
+    if (const uint64_t orig = gStandaloneOrigRbsHandleIsApp.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static bool StandaloneRbsHandleIsLifecycleManaged(void *self, void *sel)
+{
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) return true;
+    if (const uint64_t orig = gStandaloneOrigRbsHandleIsLifecycle.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<bool (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return false;
+}
+
+static void *StandaloneRbsHandleHostProcess(void *self, void *sel)
+{
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) return nullptr;
+    if (const uint64_t orig = gStandaloneOrigRbsHandleHost.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<void *(*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return nullptr;
+}
+
+struct DarwinAuditToken {
+    uint32_t val[8];
+};
+
+static DarwinAuditToken StandaloneRbsHandleAuditToken(void *self, void *sel)
+{
+    if (self == gStandaloneProcessHandle.load(std::memory_order_acquire)) {
+        const uint32_t pid = CurrentSession().logicalPid
+            ? static_cast<uint32_t>(CurrentSession().logicalPid)
+            : 1000u;
+        return DarwinAuditToken {{0u, 501u, 501u, 501u, 501u, pid, 100000u, pid}};
+    }
+    if (const uint64_t orig = gStandaloneOrigRbsHandleAuditToken.load(std::memory_order_acquire)) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<DarwinAuditToken (*)(void *, void *)>(hm_pac_sign_pointer(orig, 0, 0))(self, sel);
+    }
+    return DarwinAuditToken {{0u, 501u, 501u, 501u, 501u, 1000u, 100000u, 1000u}};
 }
 
 static void *StandaloneApplicationInitializationContext(void *, void *, void *)
@@ -1540,16 +2498,66 @@ void InstallStandalonePreUiHooks()
     if (session.fullSimulatorProcess.load(std::memory_order_acquire) || hm_vpm_simulator_active()) {
         return;
     }
-    static std::atomic<bool> attempted {false};
-    if (attempted.exchange(true, std::memory_order_acq_rel)) {
+    const uint64_t sessionKey = session.logicalPid ? session.logicalPid : session.g_guestBegin;
+    if (!sessionKey) return;
+    if (gStandaloneHooksSessionKey.exchange(sessionKey, std::memory_order_acq_rel) == sessionKey) {
         return;
     }
+    // Reset per-session cached guest pointers when launching a new standalone session.
+    {
+        std::lock_guard<std::mutex> lock(gStandaloneBgTaskMutex);
+        for (auto it = gStandaloneBgTasks.begin(); it != gStandaloneBgTasks.end(); ) {
+            if (it->second.sessionKey != sessionKey) {
+                it = gStandaloneBgTasks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        gStandaloneActiveBgTaskCount.store(static_cast<uint32_t>(gStandaloneBgTasks.size()),
+            std::memory_order_release);
+    }
+    gStandaloneCachedInitCtx.store(nullptr, std::memory_order_release);
+    gStandaloneCachedDisplayCtx.store(nullptr, std::memory_order_release);
+    gStandaloneProcessIdentity.store(nullptr, std::memory_order_release);
+    gStandaloneProcessHandle.store(nullptr, std::memory_order_release);
+    gStandaloneBundleIdStr.store(nullptr, std::memory_order_release);
+    gStandaloneProcessNameStr.store(nullptr, std::memory_order_release);
+    gStandaloneContentSizeLarge.store(nullptr, std::memory_order_release);
+    gStandaloneOrigUisDispConfig.store(0, std::memory_order_release);
+    gStandaloneOrigAppContentSize.store(0, std::memory_order_release);
+    gStandaloneOrigScreenTraits.store(0, std::memory_order_release);
+    gStandaloneOrigScreenCornerRadius.store(0, std::memory_order_release);
+    gStandaloneOrigScreenScale.store(0, std::memory_order_release);
+    gStandaloneOrigScreenNativeScale.store(0, std::memory_order_release);
+    gStandaloneOrigFallbackTraits.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdBundleId.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdJobLabel.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdShortDesc.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdDesc.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsApp.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsEmbedded.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsExt.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsXpc.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsDaemon.store(0, std::memory_order_release);
+    gStandaloneOrigRbsIdIsAnon.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleIdentity.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandlePid.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleIsValid.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleName.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleIsApp.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleIsLifecycle.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleHost.store(0, std::memory_order_release);
+    gStandaloneOrigRbsHandleAuditToken.store(0, std::memory_order_release);
+
     GuestX18Guard x18Guard;
     if (!GuestObjcRuntimeSymbol("_objc_getClass") || !GuestObjcRuntimeSymbol("_sel_registerName")) return;
     if (uint64_t dlsymAddr = GuestObjcRuntimeSymbol("_dlsym")) {
         using DlsymFn = void *(*)(void *, const char *);
         if (void *dladdrPtr = reinterpret_cast<DlsymFn>(dlsymAddr)(reinterpret_cast<void *>(intptr_t(-2)), "dladdr")) {
             gStandaloneGuestDladdr.store(dladdrPtr, std::memory_order_release);
+        }
+        if (uint64_t clsNameAddr = GuestObjcRuntimeSymbol("_class_getName")) {
+            gStandaloneClassGetName.store(reinterpret_cast<void *>(clsNameAddr), std::memory_order_release);
         }
     }
     GuestSceneCalls calls;
@@ -1560,12 +2568,26 @@ void InstallStandalonePreUiHooks()
     const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
     const auto setImp = reinterpret_cast<SetImp>(GuestObjcRuntimeSymbol("_method_setImplementation"));
     if (getMethod && setImp) {
+        auto hookSave = [&](void *cls, const char *selName, void *newImp, std::atomic<uint64_t> &origSlot) {
+            if (!cls || !selName || !newImp) return;
+            if (void *m = getMethod(cls, calls.selector(selName))) {
+                SyncCurrentGuestX18();
+                void *orig = setImp(m, newImp);
+                origSlot.store(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)),
+                    std::memory_order_release);
+            }
+        };
         if (void *uisClient = calls.getClass("UISApplicationSupportClient")) {
             if (void *m = getMethod(uisClient, calls.selector("applicationInitializationContextWithParameters:"))) {
                 setImp(m, reinterpret_cast<void *>(StandaloneApplicationInitializationContext));
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "[TUNE] standalone_uis_client_hooked=1");
             }
+        }
+        if (void *uisDisp = calls.getClass("UISDisplayContext")) {
+            hookSave(uisDisp, "displayConfiguration",
+                reinterpret_cast<void *>(StandaloneUisDisplayContextDisplayConfig),
+                gStandaloneOrigUisDispConfig);
         }
         if (void *uiApp = calls.getClass("UIApplication")) {
             if (void *m = getMethod(uiApp, calls.selector("beginBackgroundTaskWithExpirationHandler:"))) {
@@ -1576,6 +2598,33 @@ void InstallStandalonePreUiHooks()
             }
             if (void *m = getMethod(uiApp, calls.selector("endBackgroundTask:"))) {
                 setImp(m, reinterpret_cast<void *>(StandaloneEndBackgroundTask));
+            }
+            if (void *m = getMethod(uiApp, calls.selector("backgroundTimeRemaining"))) {
+                setImp(m, reinterpret_cast<void *>(StandaloneBackgroundTimeRemaining));
+            }
+            hookSave(uiApp, "preferredContentSizeCategory",
+                reinterpret_cast<void *>(StandaloneAppPreferredContentSizeCategory),
+                gStandaloneOrigAppContentSize);
+        }
+        if (void *uiScreen = calls.getClass("UIScreen")) {
+            hookSave(uiScreen, "traitCollection",
+                reinterpret_cast<void *>(StandaloneScreenTraitCollection),
+                gStandaloneOrigScreenTraits);
+            hookSave(uiScreen, "_displayCornerRadius",
+                reinterpret_cast<void *>(StandaloneScreenDisplayCornerRadius),
+                gStandaloneOrigScreenCornerRadius);
+            hookSave(uiScreen, "scale",
+                reinterpret_cast<void *>(StandaloneScreenScale),
+                gStandaloneOrigScreenScale);
+            hookSave(uiScreen, "nativeScale",
+                reinterpret_cast<void *>(StandaloneScreenNativeScale),
+                gStandaloneOrigScreenNativeScale);
+        }
+        if (void *tcCls = calls.getClass("UITraitCollection")) {
+            if (void *tcMeta = calls.getObjectClass(tcCls)) {
+                hookSave(tcMeta, "_fallbackTraitCollection",
+                    reinterpret_cast<void *>(StandaloneFallbackTraitCollection),
+                    gStandaloneOrigFallbackTraits);
             }
         }
         if (void *rbs = calls.getClass("RBSAssertion")) {
@@ -1605,10 +2654,30 @@ void InstallStandalonePreUiHooks()
             if (void *m = getMethod(calls.getObjectClass(rbsIdCls), calls.selector("identityOfCurrentProcess"))) {
                 setImp(m, reinterpret_cast<void *>(StandaloneRbsIdentityOfCurrentProcess));
             }
+            hookSave(rbsIdCls, "embeddedApplicationIdentifier",
+                reinterpret_cast<void *>(StandaloneRbsIdBundleId), gStandaloneOrigRbsIdBundleId);
+            hookSave(rbsIdCls, "applicationJobLabel",
+                reinterpret_cast<void *>(StandaloneRbsIdJobLabel), gStandaloneOrigRbsIdJobLabel);
+            hookSave(rbsIdCls, "shortDescription",
+                reinterpret_cast<void *>(StandaloneRbsIdShortDesc), gStandaloneOrigRbsIdShortDesc);
+            hookSave(rbsIdCls, "description",
+                reinterpret_cast<void *>(StandaloneRbsIdDesc), gStandaloneOrigRbsIdDesc);
+            hookSave(rbsIdCls, "isApplication",
+                reinterpret_cast<void *>(StandaloneRbsIdIsApp), gStandaloneOrigRbsIdIsApp);
+            hookSave(rbsIdCls, "isEmbeddedApplication",
+                reinterpret_cast<void *>(StandaloneRbsIdIsEmbedded), gStandaloneOrigRbsIdIsEmbedded);
+            hookSave(rbsIdCls, "isExtension",
+                reinterpret_cast<void *>(StandaloneRbsIdIsExt), gStandaloneOrigRbsIdIsExt);
+            hookSave(rbsIdCls, "isXPCService",
+                reinterpret_cast<void *>(StandaloneRbsIdIsXpc), gStandaloneOrigRbsIdIsXpc);
+            hookSave(rbsIdCls, "isDaemon",
+                reinterpret_cast<void *>(StandaloneRbsIdIsDaemon), gStandaloneOrigRbsIdIsDaemon);
+            hookSave(rbsIdCls, "isAnonymous",
+                reinterpret_cast<void *>(StandaloneRbsIdIsAnon), gStandaloneOrigRbsIdIsAnon);
         }
         if (void *rbsHandleCls = calls.getClass("RBSProcessHandle")) {
             // Do NOT call -init on RBSProcessHandle (it asserts unavailable).
-            // +alloc gives a valid zeroed instance whose identity/pid/isValid we hook.
+            // +alloc gives a valid zeroed instance whose identity/pid/isValid/name/auditToken we hook.
             void *handleObj = calls.callObject(rbsHandleCls, "alloc");
             if (handleObj) {
                 calls.callObject(handleObj, "retain");
@@ -1617,15 +2686,22 @@ void InstallStandalonePreUiHooks()
             if (void *m = getMethod(calls.getObjectClass(rbsHandleCls), calls.selector("currentProcess"))) {
                 setImp(m, reinterpret_cast<void *>(StandaloneRbsCurrentProcess));
             }
-            if (void *m = getMethod(rbsHandleCls, calls.selector("identity"))) {
-                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandleIdentity));
-            }
-            if (void *m = getMethod(rbsHandleCls, calls.selector("pid"))) {
-                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandlePid));
-            }
-            if (void *m = getMethod(rbsHandleCls, calls.selector("isValid"))) {
-                setImp(m, reinterpret_cast<void *>(StandaloneRbsHandleIsValid));
-            }
+            hookSave(rbsHandleCls, "identity",
+                reinterpret_cast<void *>(StandaloneRbsHandleIdentity), gStandaloneOrigRbsHandleIdentity);
+            hookSave(rbsHandleCls, "pid",
+                reinterpret_cast<void *>(StandaloneRbsHandlePid), gStandaloneOrigRbsHandlePid);
+            hookSave(rbsHandleCls, "isValid",
+                reinterpret_cast<void *>(StandaloneRbsHandleIsValid), gStandaloneOrigRbsHandleIsValid);
+            hookSave(rbsHandleCls, "name",
+                reinterpret_cast<void *>(StandaloneRbsHandleName), gStandaloneOrigRbsHandleName);
+            hookSave(rbsHandleCls, "isApplication",
+                reinterpret_cast<void *>(StandaloneRbsHandleIsApp), gStandaloneOrigRbsHandleIsApp);
+            hookSave(rbsHandleCls, "isLifecycleManaged",
+                reinterpret_cast<void *>(StandaloneRbsHandleIsLifecycleManaged), gStandaloneOrigRbsHandleIsLifecycle);
+            hookSave(rbsHandleCls, "hostProcess",
+                reinterpret_cast<void *>(StandaloneRbsHandleHostProcess), gStandaloneOrigRbsHandleHost);
+            hookSave(rbsHandleCls, "auditToken",
+                reinterpret_cast<void *>(StandaloneRbsHandleAuditToken), gStandaloneOrigRbsHandleAuditToken);
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "[TUNE] standalone_rbs_identity=%{public}p handle=%{public}p",
@@ -1816,7 +2892,8 @@ void *ObserveSceneException(void *exception)
         session.lastExceptionTimestampNs = uint64_t(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
     }
 
-    if (activeProbe && inspectingUiSnapshot && session.sceneEventCallbacks.load() == 0) {
+    if (activeProbe && inspectingUiSnapshot && session.sceneEventCallbacks.load() == 0 &&
+        session.fullSimulatorProcess.load(std::memory_order_acquire)) {
         RestoreExceptionObserver();
         siglongjmp(*activeProbe, 1);
     }

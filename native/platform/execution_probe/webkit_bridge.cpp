@@ -48,6 +48,8 @@ struct WebKitHookImps {
     void *origSetSchemeHandler = nullptr;
     void *scriptMessageClass = nullptr;
     void *navigationActionClass = nullptr;
+    void *windowFeaturesClass = nullptr;
+    void *frameInfoClass = nullptr;
     std::atomic<bool> simPumpRunning {false};
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
     void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
@@ -72,6 +74,13 @@ WebKitHookImps &CurrentWebKitHooks()
 std::mutex gSimWebSessionsMutex;
 std::unordered_map<uint64_t, GuestSessionState *> gSimWebSessions;
 std::atomic<uint32_t> gNextSimWebViewId {10000};
+
+struct WebViewZOrderState {
+    int32_t zOrder = 0;
+    bool occluded = false;
+};
+std::mutex gWebViewZStateMutex;
+std::unordered_map<uint32_t, WebViewZOrderState> gWebViewZState;
 
 void ScheduleHeadlessWebKitPumpIfNeeded();
 
@@ -513,11 +522,24 @@ void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
 
 // Runtime ObjC class HMBridgeNavigationAction (responds to -request, -navigationType, -sourceFrame, -targetFrame)
 const char kNavActionRequestKey = 0;
+const char kNavActionIsPopupKey = 0;
+const char kFrameInfoWebViewKey = 0;
+const char kFrameInfoRequestKey = 0;
 
 void *HMBridgeNavActionRequest(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kNavActionRequestKey); }
 int64_t HMBridgeNavActionType(void *, void *) { GuestX18Guard g; return 0; /* WKNavigationTypeLinkActivated */ }
-void *HMBridgeNavActionFrame(void *self, void *) { GuestX18Guard g; return self; }
+void *HMBridgeNavActionSourceFrame(void *self, void *) { GuestX18Guard g; return self; }
+void *HMBridgeNavActionTargetFrame(void *self, void *)
+{
+    GuestX18Guard g;
+    // Per WKNavigationAction docs, targetFrame == nil indicates a new window (target="_blank" / window.open).
+    if (GetAssoc(self, &kNavActionIsPopupKey) != nullptr) return nullptr;
+    return self;
+}
 int64_t HMBridgeNavActionZero(void *, void *) { GuestX18Guard g; return 0; }
+void *HMBridgeNilReturn(void *, void *) { GuestX18Guard g; return nullptr; }
+void *HMBridgeFrameInfoWebView(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kFrameInfoWebViewKey); }
+void *HMBridgeFrameInfoRequest(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kFrameInfoRequestKey); }
 
 void *EnsureNavigationActionClass(const GuestSceneCalls &calls)
 {
@@ -539,14 +561,268 @@ void *EnsureNavigationActionClass(const GuestSceneCalls &calls)
     if (!cls) return nullptr;
     addMethod(cls, calls.selector("request"), reinterpret_cast<void *>(&HMBridgeNavActionRequest), "@@:");
     addMethod(cls, calls.selector("navigationType"), reinterpret_cast<void *>(&HMBridgeNavActionType), "q@:");
-    addMethod(cls, calls.selector("sourceFrame"), reinterpret_cast<void *>(&HMBridgeNavActionFrame), "@@:");
-    addMethod(cls, calls.selector("targetFrame"), reinterpret_cast<void *>(&HMBridgeNavActionFrame), "@@:");
+    addMethod(cls, calls.selector("sourceFrame"), reinterpret_cast<void *>(&HMBridgeNavActionSourceFrame), "@@:");
+    addMethod(cls, calls.selector("targetFrame"), reinterpret_cast<void *>(&HMBridgeNavActionTargetFrame), "@@:");
     addMethod(cls, calls.selector("isMainFrame"), reinterpret_cast<void *>(&HMBridgeFrameInfoIsMainFrame), "B@:");
     addMethod(cls, calls.selector("modifierFlags"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
     addMethod(cls, calls.selector("buttonNumber"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
     regCls(cls);
     hooks.navigationActionClass = cls;
     return cls;
+}
+
+void *EnsureWindowFeaturesClass(const GuestSceneCalls &calls)
+{
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.windowFeaturesClass) return hooks.windowFeaturesClass;
+    void *existing = calls.getClass("HMBridgeWindowFeatures");
+    if (existing) {
+        hooks.windowFeaturesClass = existing;
+        return existing;
+    }
+    using AllocClsFn = void *(*)(void *, const char *, size_t);
+    using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+    using RegClsFn = void (*)(void *);
+    const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    if (!allocCls || !addMethod || !regCls) return nullptr;
+    void *superCls = calls.getClass("WKWindowFeatures");
+    if (!superCls) superCls = calls.getClass("NSObject");
+    if (!superCls) return nullptr;
+    void *cls = allocCls(superCls, "HMBridgeWindowFeatures", 0);
+    if (!cls) return nullptr;
+    for (const char *sel : {"menuBarVisibility", "statusBarVisibility", "toolbarsVisibility",
+            "allowsResizing", "x", "y", "width", "height"}) {
+        addMethod(cls, calls.selector(sel), reinterpret_cast<void *>(&HMBridgeNilReturn), "@@:");
+    }
+    regCls(cls);
+    hooks.windowFeaturesClass = cls;
+    return cls;
+}
+
+void *EnsureFrameInfoClass(const GuestSceneCalls &calls)
+{
+    auto &hooks = CurrentWebKitHooks();
+    if (hooks.frameInfoClass) return hooks.frameInfoClass;
+    void *existing = calls.getClass("HMBridgeFrameInfo");
+    if (existing) {
+        hooks.frameInfoClass = existing;
+        return existing;
+    }
+    using AllocClsFn = void *(*)(void *, const char *, size_t);
+    using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+    using RegClsFn = void (*)(void *);
+    const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    if (!allocCls || !addMethod || !regCls) return nullptr;
+    void *superCls = calls.getClass("WKFrameInfo");
+    if (!superCls) superCls = calls.getClass("NSObject");
+    if (!superCls) return nullptr;
+    void *cls = allocCls(superCls, "HMBridgeFrameInfo", 0);
+    if (!cls) return nullptr;
+    addMethod(cls, calls.selector("isMainFrame"), reinterpret_cast<void *>(&HMBridgeFrameInfoIsMainFrame), "B@:");
+    addMethod(cls, calls.selector("webView"), reinterpret_cast<void *>(&HMBridgeFrameInfoWebView), "@@:");
+    addMethod(cls, calls.selector("request"), reinterpret_cast<void *>(&HMBridgeFrameInfoRequest), "@@:");
+    addMethod(cls, calls.selector("securityOrigin"), reinterpret_cast<void *>(&HMBridgeNilReturn), "@@:");
+    regCls(cls);
+    hooks.frameInfoClass = cls;
+    return cls;
+}
+
+void *CreateGuestFrameInfo(const GuestSceneCalls &calls, void *wv, const std::string &urlStr)
+{
+    void *cls = EnsureFrameInfoClass(calls);
+    if (!cls) return nullptr;
+    void *obj = calls.callObject(cls, "alloc");
+    if (!obj) return nullptr;
+    if (void *nsObj = calls.getClass("NSObject")) {
+        using GetMethodFn = void *(*)(void *, void *);
+        using GetImpFn = void *(*)(void *);
+        const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+        const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+        if (getMethod && getImp) {
+            void *sel = calls.selector("init");
+            if (void *m = getMethod(nsObj, sel)) {
+                if (void *imp = getImp(m)) {
+                    using InitFn = void *(*)(void *, void *);
+                    SyncCurrentGuestX18();
+                    obj = reinterpret_cast<InitFn>(imp)(obj, sel);
+                }
+            }
+        }
+    }
+    if (!obj) return nullptr;
+    SetAssoc(obj, &kFrameInfoWebViewKey, wv, 0 /* ASSIGN */);
+    if (!urlStr.empty()) {
+        void *nsUrlCls = calls.getClass("NSURL");
+        void *nsReqCls = calls.getClass("NSURLRequest");
+        void *nsUrl = nsUrlCls ? calls.callObjects(nsUrlCls, "URLWithString:", Utf8ToGuestNSString(calls, urlStr)) : nullptr;
+        void *nsReq = (nsReqCls && nsUrl) ? calls.callObjects(nsReqCls, "requestWithURL:", nsUrl) : nullptr;
+        if (nsReq) SetAssoc(obj, &kFrameInfoRequestKey, nsReq, 1);
+    }
+    return obj; // +1 retained; caller releases
+}
+
+struct JsDialogBlockDescriptor {
+    unsigned long reserved;
+    unsigned long size;
+};
+
+struct JsAlertCompletionBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(void *);
+    JsDialogBlockDescriptor *descriptor;
+};
+
+struct JsConfirmCompletionBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(void *, bool);
+    JsDialogBlockDescriptor *descriptor;
+};
+
+struct JsPromptCompletionBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(void *, void *);
+    JsDialogBlockDescriptor *descriptor;
+};
+
+JsDialogBlockDescriptor gJsAlertDesc {0, sizeof(JsAlertCompletionBlock)};
+JsDialogBlockDescriptor gJsConfirmDesc {0, sizeof(JsConfirmCompletionBlock)};
+JsDialogBlockDescriptor gJsPromptDesc {0, sizeof(JsPromptCompletionBlock)};
+
+void JsAlertCompletionInvoke(void *)
+{
+    GuestX18Guard g;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit", "JS alert panel completed");
+}
+
+void JsConfirmCompletionInvoke(void *, bool result)
+{
+    GuestX18Guard g;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit", "JS confirm panel completed result=%{public}d", int(result));
+}
+
+void JsPromptCompletionInvoke(void *, void *textObj)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    const std::string text = GuestNSStringToUtf8(calls, textObj);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit", "JS prompt panel completed text=%{public}s", text.c_str());
+}
+
+void PresentFallbackAlertInGuest(GuestSceneCalls &calls, void *wv, const std::string &message)
+{
+    if (CurrentSession().headless.load(std::memory_order_acquire) ||
+        CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+        return;
+    }
+    void *alertCls = calls.getClass("UIAlertController");
+    void *actionCls = calls.getClass("UIAlertAction");
+    if (!alertCls || !actionCls || !wv) return;
+    void *win = calls.callObject(wv, "window");
+    void *vc = win ? calls.callObject(win, "rootViewController") : nullptr;
+    while (vc && calls.lookup(vc, "presentedViewController")) {
+        void *next = calls.callObject(vc, "presentedViewController");
+        if (!next || next == vc) break;
+        vc = next;
+    }
+    if (!vc) return;
+    void *createImp = calls.lookup(alertCls, "alertControllerWithTitle:message:preferredStyle:");
+    void *actionImp = calls.lookup(actionCls, "actionWithTitle:style:handler:");
+    void *presentImp = calls.lookup(vc, "presentViewController:animated:completion:");
+    if (!createImp || !actionImp || !presentImp) return;
+    using CreateAlertFn = void *(*)(void *, void *, void *, void *, int64_t);
+    using CreateActionFn = void *(*)(void *, void *, void *, int64_t, void *);
+    using PresentFn = void (*)(void *, void *, void *, bool, void *);
+    SyncCurrentGuestX18();
+    void *alert = reinterpret_cast<CreateAlertFn>(createImp)(
+        alertCls, calls.selector("alertControllerWithTitle:message:preferredStyle:"),
+        nullptr, Utf8ToGuestNSString(calls, message), 1 /* UIAlertControllerStyleAlert */);
+    if (!alert) return;
+    SyncCurrentGuestX18();
+    void *okAction = reinterpret_cast<CreateActionFn>(actionImp)(
+        actionCls, calls.selector("actionWithTitle:style:handler:"),
+        Utf8ToGuestNSString(calls, "OK"), 0 /* UIAlertActionStyleDefault */, nullptr);
+    if (okAction) calls.callObjects(alert, "addAction:", okAction);
+    SyncCurrentGuestX18();
+    reinterpret_cast<PresentFn>(presentImp)(
+        vc, calls.selector("presentViewController:animated:completion:"), alert, true, nullptr);
+}
+
+bool RoutePopupUrlToOpenURLBridge(GuestSceneCalls &calls, void *nsUrl)
+{
+    if (!nsUrl) return false;
+    void *appCls = calls.getClass("UIApplication");
+    void *sharedApp = appCls ? calls.callObject(appCls, "sharedApplication") : nullptr;
+    if (!sharedApp) return false;
+    if (void *imp = calls.lookup(sharedApp, "openURL:options:completionHandler:")) {
+        void *dictCls = calls.getClass("NSDictionary");
+        void *emptyOpts = dictCls ? calls.callObject(dictCls, "dictionary") : nullptr;
+        using OpenFn = void (*)(void *, void *, void *, void *, void *);
+        SyncCurrentGuestX18();
+        reinterpret_cast<OpenFn>(imp)(
+            sharedApp, calls.selector("openURL:options:completionHandler:"), nsUrl, emptyOpts, nullptr);
+        return true;
+    }
+    if (calls.lookup(sharedApp, "openURL:")) {
+        calls.callObjects(sharedApp, "openURL:", nsUrl);
+        return true;
+    }
+    return false;
+}
+
+bool IsHttpOrHttpsUrl(const std::string &url)
+{
+    return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0 ||
+           url.rfind("HTTP://", 0) == 0 || url.rfind("HTTPS://", 0) == 0;
+}
+
+const std::string &GetNavAndDialogShimScript()
+{
+    static const std::string kScript =
+        "(function(){if(window.__hmNavHooked)return;window.__hmNavHooked=1;"
+        "document.addEventListener('click',function(e){"
+        "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
+        "if(!a)return;var h=a.getAttribute('href');"
+        "if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
+        "if(window.__hmBridge&&window.__hmBridge.post){"
+        "e.preventDefault();e.stopPropagation();"
+        "var t=(a.getAttribute('target')||'').toLowerCase();"
+        "if(t&&t!=='_self'&&t!=='_top'&&t!=='_parent'){"
+        "window.__hmBridge.post('__hm_popup',JSON.stringify({url:a.href,target:t,features:''}));"
+        "}else{"
+        "window.__hmBridge.post('__hm_nav_action',JSON.stringify({url:a.href}));"
+        "}}},true);"
+        "window.open=function(u,t,f){"
+        "var resolved='';try{resolved=u?new URL(String(u),location.href).href:'';}catch(e){resolved=String(u||'');}"
+        "if(resolved&&window.__hmBridge&&window.__hmBridge.post){"
+        "try{window.__hmBridge.post('__hm_popup',JSON.stringify({url:resolved,target:String(t||'_blank'),features:String(f||'')}));}catch(e){}}"
+        "return {closed:false,close:function(){this.closed=true;},focus:function(){},blur:function(){},location:{href:resolved}};"
+        "};"
+        "window.alert=function(m){"
+        "try{if(window.__hmBridge&&window.__hmBridge.post){"
+        "window.__hmBridge.post('__hm_js_alert',JSON.stringify({message:String(m===undefined?'':m)}));}}catch(e){}"
+        "};"
+        "window.confirm=function(m){"
+        "try{if(window.__hmBridge&&window.__hmBridge.post){"
+        "window.__hmBridge.post('__hm_js_confirm',JSON.stringify({message:String(m===undefined?'':m)}));}}catch(e){}"
+        "return true;"
+        "};"
+        "window.prompt=function(m,d){"
+        "try{if(window.__hmBridge&&window.__hmBridge.post){"
+        "window.__hmBridge.post('__hm_js_prompt',JSON.stringify({message:String(m===undefined?'':m),defaultText:String(d===undefined?'':d)}));}}catch(e){}"
+        "return d===undefined?'':String(d);"
+        "};"
+        "})();";
+    return kScript;
 }
 
 struct NavPolicyBlockDescriptor {
@@ -979,6 +1255,10 @@ void HookWKWebViewDealloc(void *self, void *sel)
             const uint32_t id = it->second;
             bridge.views.erase(id);
             bridge.viewIdByGuest.erase(it);
+            {
+                std::lock_guard<std::mutex> zlock(gWebViewZStateMutex);
+                gWebViewZState.erase(id);
+            }
             bridge.hostCommands.push_back({id, 0, "destroy", "", ""});
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
                 "Destroyed WKWebView id=%{public}u ptr=%{public}p", id, self);
@@ -1073,6 +1353,29 @@ void *HookWKWebViewLoadRequest(void *self, void *, void *requestObj)
         if (it != bridge.views.end()) {
             it->second.url = url;
             it->second.isLoading = true;
+        }
+        // Push existing guest NSHTTPCookieStorage cookies for HTTP(S) URLs to ArkWeb before loading.
+        if (urlObj && IsHttpOrHttpsUrl(url)) {
+            if (void *storageCls = calls.getClass("NSHTTPCookieStorage")) {
+                if (void *storage = calls.callObject(storageCls, "sharedHTTPCookieStorage")) {
+                    if (void *cookies = calls.callObjects(storage, "cookiesForURL:", urlObj)) {
+                        const unsigned long cCount = std::min<unsigned long>(calls.callCount(cookies, "count"), 64);
+                        for (unsigned long ci = 0; ci < cCount; ++ci) {
+                            void *c = calls.callObjects(cookies, "objectAtIndex:", reinterpret_cast<void *>(ci));
+                            if (!c) continue;
+                            const std::string cname = GuestNSStringToUtf8(calls, calls.callObject(c, "name"));
+                            const std::string cval = GuestNSStringToUtf8(calls, calls.callObject(c, "value"));
+                            if (cname.empty()) continue;
+                            std::string cpath = GuestNSStringToUtf8(calls, calls.callObject(c, "path"));
+                            if (cpath.empty()) cpath = "/";
+                            std::string hdr = cname + "=" + cval + "; Path=" + cpath;
+                            if (calls.callCount(c, "isSecure")) hdr += "; Secure";
+                            if (calls.callCount(c, "isHTTPOnly")) hdr += "; HttpOnly";
+                            bridge.hostCommands.push_back({id, 0, "setCookie", url, hdr});
+                        }
+                    }
+                }
+            }
         }
         bridge.hostCommands.push_back({id, 0, "loadUrl", url, ""});
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
@@ -1334,6 +1637,187 @@ void ScheduleHeadlessWebKitPumpIfNeeded()
     hooks.dispatchAfterF(when, hooks.mainQueue, nullptr, HeadlessWebKitPumpTick);
 }
 
+void InvokeVoidBlock(void *block)
+{
+    if (!block) return;
+    auto *lit = reinterpret_cast<GuestBlockLiteral *>(block);
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    using Fn = void (*)(void *);
+    SyncCurrentGuestX18();
+    reinterpret_cast<Fn>(hm_pac_sign_pointer(fnAddr, 0, 0))(block);
+}
+
+void InvokeObjBlock(void *block, void *arg)
+{
+    if (!block) return;
+    auto *lit = reinterpret_cast<GuestBlockLiteral *>(block);
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    using Fn = void (*)(void *, void *);
+    SyncCurrentGuestX18();
+    reinterpret_cast<Fn>(hm_pac_sign_pointer(fnAddr, 0, 0))(block, arg);
+}
+
+void EnqueueCookieCommandToHost(GuestSceneCalls &calls, void *cookieObj, bool isDelete)
+{
+    if (!cookieObj) return;
+    const std::string name = GuestNSStringToUtf8(calls, calls.callObject(cookieObj, "name"));
+    const std::string val = GuestNSStringToUtf8(calls, calls.callObject(cookieObj, "value"));
+    std::string domain = GuestNSStringToUtf8(calls, calls.callObject(cookieObj, "domain"));
+    std::string path = GuestNSStringToUtf8(calls, calls.callObject(cookieObj, "path"));
+    if (name.empty() || domain.empty()) return;
+    if (path.empty()) path = "/";
+    std::string cleanDomain = domain;
+    if (!cleanDomain.empty() && cleanDomain[0] == '.') cleanDomain.erase(0, 1);
+    const bool secure = calls.callCount(cookieObj, "isSecure") != 0;
+    const bool httpOnly = calls.callCount(cookieObj, "isHTTPOnly") != 0;
+    const std::string url = std::string(secure ? "https://" : "http://") + cleanDomain + path;
+    std::string header = name + "=" + (isDelete ? "" : val) + "; Domain=" + domain + "; Path=" + path;
+    if (isDelete) {
+        header += "; Max-Age=0";
+    }
+    if (secure) header += "; Secure";
+    if (httpOnly) header += "; HttpOnly";
+    auto &bridge = CurrentSession().webViewBridge;
+    std::lock_guard<std::mutex> lock(bridge.mutex);
+    uint32_t targetId = 0;
+    if (!bridge.views.empty()) targetId = bridge.views.begin()->first;
+    bridge.hostCommands.push_back({targetId, 0, isDelete ? "deleteCookie" : "setCookie", url, header});
+}
+
+void HookWKCookieStoreSetCookie(void *, void *, void *cookieObj, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (cookieObj) {
+        if (void *storageCls = calls.getClass("NSHTTPCookieStorage")) {
+            if (void *storage = calls.callObject(storageCls, "sharedHTTPCookieStorage")) {
+                calls.callObjects(storage, "setCookie:", cookieObj);
+            }
+        }
+        EnqueueCookieCommandToHost(calls, cookieObj, false);
+    }
+    InvokeVoidBlock(completion);
+}
+
+void HookWKCookieStoreDeleteCookie(void *, void *, void *cookieObj, void *completion)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (cookieObj) {
+        if (void *storageCls = calls.getClass("NSHTTPCookieStorage")) {
+            if (void *storage = calls.callObject(storageCls, "sharedHTTPCookieStorage")) {
+                calls.callObjects(storage, "deleteCookie:", cookieObj);
+            }
+        }
+        EnqueueCookieCommandToHost(calls, cookieObj, true);
+    }
+    InvokeVoidBlock(completion);
+}
+
+void HookWKCookieStoreGetAllCookies(void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (!completion) return;
+    GuestSceneCalls calls;
+    void *cookies = nullptr;
+    if (void *storageCls = calls.getClass("NSHTTPCookieStorage")) {
+        if (void *storage = calls.callObject(storageCls, "sharedHTTPCookieStorage")) {
+            cookies = calls.callObject(storage, "cookies");
+        }
+    }
+    if (!cookies) {
+        if (void *arrCls = calls.getClass("NSArray")) {
+            cookies = calls.callObject(arrCls, "array");
+        }
+    }
+    InvokeObjBlock(completion, cookies);
+}
+
+void SyncCookiesFromHostToGuest(GuestSceneCalls &calls, const std::string &urlStr, const std::string &cookieStr)
+{
+    if (urlStr.empty() || cookieStr.empty()) return;
+    void *storageCls = calls.getClass("NSHTTPCookieStorage");
+    void *cookieCls = calls.getClass("NSHTTPCookie");
+    void *dictCls = calls.getClass("NSMutableDictionary");
+    if (!storageCls || !cookieCls || !dictCls) return;
+    void *storage = calls.callObject(storageCls, "sharedHTTPCookieStorage");
+    if (!storage) return;
+
+    // Extract host from urlStr
+    std::string host;
+    const auto schemePos = urlStr.find("://");
+    if (schemePos != std::string::npos) {
+        const size_t hostStart = schemePos + 3;
+        size_t hostEnd = urlStr.find_first_of(":/?#", hostStart);
+        host = (hostEnd == std::string::npos)
+            ? urlStr.substr(hostStart)
+            : urlStr.substr(hostStart, hostEnd - hostStart);
+    }
+    if (host.empty()) return;
+
+    void *kName = Utf8ToGuestNSString(calls, "Name");
+    void *kValue = Utf8ToGuestNSString(calls, "Value");
+    void *kDomain = Utf8ToGuestNSString(calls, "Domain");
+    void *kPath = Utf8ToGuestNSString(calls, "Path");
+    void *nsDomain = Utf8ToGuestNSString(calls, host);
+    void *nsPath = Utf8ToGuestNSString(calls, "/");
+    if (!kName || !kValue || !kDomain || !kPath || !nsDomain || !nsPath) return;
+
+    size_t pos = 0;
+    unsigned synced = 0;
+    while (pos < cookieStr.size() && synced < 64) {
+        size_t semi = cookieStr.find(';', pos);
+        std::string pair = (semi == std::string::npos)
+            ? cookieStr.substr(pos)
+            : cookieStr.substr(pos, semi - pos);
+        pos = (semi == std::string::npos) ? cookieStr.size() : (semi + 1);
+        size_t eq = pair.find('=');
+        if (eq == std::string::npos) continue;
+        std::string n = pair.substr(0, eq);
+        std::string v = pair.substr(eq + 1);
+        auto trim = [](std::string &s) {
+            size_t b = 0;
+            while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+            size_t e = s.size();
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+            s = s.substr(b, e - b);
+        };
+        trim(n);
+        trim(v);
+        if (n.empty()) continue;
+        void *dict = calls.callObject(dictCls, "dictionary");
+        if (!dict) continue;
+        void *nsN = Utf8ToGuestNSString(calls, n);
+        void *nsV = Utf8ToGuestNSString(calls, v);
+        if (!nsN || !nsV) continue;
+        calls.callObjects(dict, "setObject:forKey:", nsN, kName);
+        calls.callObjects(dict, "setObject:forKey:", nsV, kValue);
+        calls.callObjects(dict, "setObject:forKey:", nsDomain, kDomain);
+        calls.callObjects(dict, "setObject:forKey:", nsPath, kPath);
+        if (void *cookie = calls.callObjects(cookieCls, "cookieWithProperties:", dict)) {
+            calls.callObjects(storage, "setCookie:", cookie);
+            ++synced;
+        }
+    }
+}
+
+int32_t ComputeViewDfsOrder(GuestSceneCalls &calls, void *root, void *target, int32_t &counter, unsigned depth)
+{
+    if (!root || !target || depth > 48 || counter > 4096) return -1;
+    if (root == target) return counter;
+    ++counter;
+    void *subs = calls.callObject(root, "subviews");
+    const unsigned long count = std::min<unsigned long>(calls.callCount(subs, "count"), 256);
+    for (unsigned long i = 0; i < count; ++i) {
+        void *child = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+        const int32_t found = ComputeViewDfsOrder(calls, child, target, counter, depth + 1);
+        if (found >= 0) return found;
+    }
+    return -1;
+}
+
 } // namespace
 
 void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
@@ -1359,6 +1843,14 @@ void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
     if (void *cfgCls = calls.getClass("WKWebViewConfiguration")) {
         hooks.origSetSchemeHandler = ReplaceMethod(calls, cfgCls,
             "setURLSchemeHandler:forURLScheme:", reinterpret_cast<void *>(&HookSetURLSchemeHandler));
+    }
+    if (void *cookieStoreCls = calls.getClass("WKHTTPCookieStore")) {
+        ReplaceMethod(calls, cookieStoreCls, "setCookie:completionHandler:",
+            reinterpret_cast<void *>(&HookWKCookieStoreSetCookie));
+        ReplaceMethod(calls, cookieStoreCls, "deleteCookie:completionHandler:",
+            reinterpret_cast<void *>(&HookWKCookieStoreDeleteCookie));
+        ReplaceMethod(calls, cookieStoreCls, "getAllCookies:",
+            reinterpret_cast<void *>(&HookWKCookieStoreGetAllCookies));
     }
 
     if (void *uiViewCls = calls.getClass("UIView")) {
@@ -1448,6 +1940,7 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
     using BoundsFn = CGRect (*)(void *, void *);
     using ConvertFn = CGRect (*)(void *, void *, CGRect, void *);
     using AlphaFn = double (*)(void *, void *);
+    using WindowLevelFn = double (*)(void *, void *);
     using HitTestFn = void *(*)(void *, void *, LocalPoint, void *);
     using IsDescendantFn = bool (*)(void *, void *, void *);
     void *selHitTest = calls.selector("hitTest:withEvent:");
@@ -1457,6 +1950,8 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
         void *wv = entry.second;
         void *wvWindow = calls.callObject(wv, "window");
         bool visible = (wvWindow != nullptr);
+        bool occluded = false;
+        int32_t zOrder = 0;
         for (void *cur = wv; visible && cur; cur = calls.callObject(cur, "superview")) {
             if (calls.callCount(cur, "isHidden")) { visible = false; break; }
             if (void *alphaImp = calls.lookup(cur, "alpha")) {
@@ -1477,6 +1972,91 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
                 !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
                 rect.width < 1.0 || rect.height < 1.0) {
                 visible = false;
+            }
+        }
+        // Check modal/sheet presentation & higher-level UIWindow occlusion.
+        if (visible && wvWindow) {
+            double myLevel = 0.0;
+            if (void *lvlImp = calls.lookup(wvWindow, "windowLevel")) {
+                myLevel = reinterpret_cast<WindowLevelFn>(lvlImp)(wvWindow, calls.selector("windowLevel"));
+            }
+            int32_t dfsCounter = 0;
+            const int32_t dfsIdx = ComputeViewDfsOrder(calls, wvWindow, wv, dfsCounter, 0);
+            zOrder = static_cast<int32_t>(std::clamp(myLevel, -1000.0, 10000.0)) * 100 +
+                     (dfsIdx >= 0 ? (dfsIdx % 100) : 0);
+
+            const double cx = rect.x + rect.width * 0.5;
+            const double cy = rect.y + rect.height * 0.5;
+
+            // 1. Check if a higher-windowLevel visible UIWindow (e.g. alert/sheet window) covers wv.
+            if (void *winScene = calls.callObject(wvWindow, "windowScene")) {
+                if (void *wins = calls.callObject(winScene, "windows")) {
+                    const unsigned long wCount = std::min<unsigned long>(calls.callCount(wins, "count"), 16);
+                    for (unsigned long wi = 0; wi < wCount; ++wi) {
+                        void *otherWin = calls.callObjects(wins, "objectAtIndexedSubscript:", reinterpret_cast<void *>(wi));
+                        if (!otherWin || otherWin == wvWindow) continue;
+                        if (calls.callCount(otherWin, "isHidden")) continue;
+                        if (void *alphaImp = calls.lookup(otherWin, "alpha")) {
+                            if (reinterpret_cast<AlphaFn>(alphaImp)(otherWin, calls.selector("alpha")) < 0.01) continue;
+                        }
+                        double otherLevel = 0.0;
+                        if (void *lvlImp = calls.lookup(otherWin, "windowLevel")) {
+                            otherLevel = reinterpret_cast<WindowLevelFn>(lvlImp)(otherWin, calls.selector("windowLevel"));
+                        }
+                        if (otherLevel > myLevel) {
+                            if (void *hitImp = calls.lookup(otherWin, "hitTest:withEvent:")) {
+                                SyncCurrentGuestX18();
+                                if (reinterpret_cast<HitTestFn>(hitImp)(otherWin, selHitTest, LocalPoint {cx, cy}, nullptr) != nullptr) {
+                                    occluded = true;
+                                    visible = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Check if rootViewController has a presented UIKit modal/sheet covering wv.
+            if (visible && selIsDescendant) {
+                void *rootVc = calls.callObject(wvWindow, "rootViewController");
+                void *topPresented = nullptr;
+                for (void *vc = rootVc; vc && calls.lookup(vc, "presentedViewController"); ) {
+                    void *next = calls.callObject(vc, "presentedViewController");
+                    if (!next || next == vc) break;
+                    topPresented = next;
+                    vc = next;
+                }
+                if (topPresented) {
+                    void *modalView = calls.lookup(topPresented, "viewIfLoaded")
+                        ? calls.callObject(topPresented, "viewIfLoaded")
+                        : calls.callObject(topPresented, "view");
+                    if (modalView && calls.callObject(modalView, "window") == wvWindow &&
+                        !calls.callCount(modalView, "isHidden")) {
+                        bool wvInsideModal = (wv == modalView);
+                        if (!wvInsideModal) {
+                            if (void *descImp = calls.lookup(wv, "isDescendantOfView:")) {
+                                SyncCurrentGuestX18();
+                                wvInsideModal = reinterpret_cast<IsDescendantFn>(descImp)(wv, selIsDescendant, modalView);
+                            }
+                        }
+                        if (!wvInsideModal) {
+                            void *boundsImp = calls.lookup(modalView, "bounds");
+                            void *convImp = calls.lookup(modalView, "convertRect:toView:");
+                            if (boundsImp && convImp) {
+                                const CGRect mb = reinterpret_cast<BoundsFn>(boundsImp)(modalView, calls.selector("bounds"));
+                                const CGRect mRect = reinterpret_cast<ConvertFn>(convImp)(modalView, calls.selector("convertRect:toView:"), mb, wvWindow);
+                                const bool coversCenter =
+                                    cx >= mRect.x && cx <= (mRect.x + mRect.width) &&
+                                    cy >= mRect.y && cy <= (mRect.y + mRect.height);
+                                if (coversCenter && mRect.width >= 32.0 && mRect.height >= 32.0) {
+                                    occluded = true;
+                                    visible = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // Native ArkWeb overlays render above the Vulkan UIKit surface. Use UIKit's
@@ -1508,6 +2088,7 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
                     hitsWv(rect.x + padX, rect.y + rect.height - padY) ||
                     hitsWv(rect.x + rect.width - padX, rect.y + rect.height - padY);
                 if (!anyHit) {
+                    occluded = true;
                     visible = false;
                 } else {
                     // Clip top edge below overlapping UINavigationBar / toolbar.
@@ -1533,6 +2114,10 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
                     }
                 }
             }
+        }
+        {
+            std::lock_guard<std::mutex> zlock(gWebViewZStateMutex);
+            gWebViewZState[id] = WebViewZOrderState {zOrder, occluded};
         }
         std::lock_guard<std::mutex> lock(bridge.mutex);
         auto it = bridge.views.find(id);
@@ -1636,6 +2221,10 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
             ReleaseGuestBlock(evalBlock);
             continue;
         }
+        if (ev.type == "cookiesSync") {
+            SyncCookiesFromHostToGuest(calls, ev.arg1, ev.arg2);
+            continue;
+        }
         if (!wv) continue;
         if (ev.type == "didStart") {
             void *del = calls.callObject(wv, "navigationDelegate");
@@ -1675,6 +2264,206 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
                     }
                 }
                 calls.callObjects(del, "webView:didFailNavigation:withError:", wv, nullptr, errObj);
+            }
+            delivered = true;
+        } else if ((ev.type == "scriptMessage" && ev.arg1 == "__hm_popup") || ev.type == "windowNew") {
+            std::string urlStr = (ev.type == "windowNew") ? ev.arg1 : std::string();
+            if (urlStr.empty()) {
+                void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+                if (bodyObj && GuestRespondsTo(calls, bodyObj, "objectForKey:")) {
+                    void *urlVal = calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "url"));
+                    urlStr = GuestNSStringToUtf8(calls, urlVal);
+                }
+            }
+            if (!urlStr.empty()) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                    "Handling popup id=%{public}u url=%{public}s", ev.webViewId, urlStr.c_str());
+                void *nsUrlCls = calls.getClass("NSURL");
+                void *nsReqCls = calls.getClass("NSURLRequest");
+                void *nsUrl = nsUrlCls ? calls.callObjects(nsUrlCls, "URLWithString:", Utf8ToGuestNSString(calls, urlStr)) : nullptr;
+                void *nsReq = (nsReqCls && nsUrl) ? calls.callObjects(nsReqCls, "requestWithURL:", nsUrl) : nullptr;
+                void *uiDel = calls.callObject(wv, "UIDelegate");
+                bool handledByDelegate = false;
+                if (uiDel && nsReq &&
+                    GuestRespondsTo(calls, uiDel, "webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:")) {
+                    void *actCls = EnsureNavigationActionClass(calls);
+                    void *navAct = actCls ? calls.callObject(calls.callObject(actCls, "alloc"), "init") : nullptr;
+                    void *featCls = EnsureWindowFeaturesClass(calls);
+                    void *features = nullptr;
+                    if (featCls) {
+                        features = calls.callObject(featCls, "alloc");
+                        if (features && calls.lookup(features, "init")) {
+                            features = calls.callObject(features, "init");
+                        }
+                    }
+                    void *cfg = calls.callObject(wv, "configuration");
+                    if (navAct) {
+                        SetAssoc(navAct, &kNavActionRequestKey, nsReq);
+                        SetAssoc(navAct, &kNavActionIsPopupKey, navAct, 0 /* ASSIGN marker */);
+                        using CreateWvFn = void *(*)(void *, void *, void *, void *, void *, void *);
+                        if (void *imp = calls.lookup(uiDel,
+                                "webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:")) {
+                            SyncCurrentGuestX18();
+                            void *newWv = reinterpret_cast<CreateWvFn>(imp)(
+                                uiDel,
+                                calls.selector("webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"),
+                                wv, cfg, navAct, features);
+                            handledByDelegate = true;
+                            if (newWv) {
+                                void *newCfg = calls.callObject(newWv, "configuration");
+                                const uint32_t newId = EnsureWebViewRegistered(session, calls, newWv, newCfg);
+                                auto &bridge = session.webViewBridge;
+                                std::lock_guard<std::mutex> lock(bridge.mutex);
+                                auto vit = bridge.views.find(newId);
+                                if (vit != bridge.views.end()) {
+                                    vit->second.url = urlStr;
+                                    vit->second.isLoading = true;
+                                }
+                                bridge.hostCommands.push_back({newId, 0, "loadUrl", urlStr, ""});
+                            }
+                        }
+                        calls.callObject(navAct, "release");
+                    }
+                    if (features) calls.callObject(features, "release");
+                }
+                if (!handledByDelegate) {
+                    if (!IsHttpOrHttpsUrl(urlStr) && nsUrl) {
+                        RoutePopupUrlToOpenURLBridge(calls, nsUrl);
+                    } else {
+                        // Navigate in-place cleanly when no WKUIDelegate creates a popup WKWebView.
+                        auto &bridge = session.webViewBridge;
+                        std::lock_guard<std::mutex> lock(bridge.mutex);
+                        auto vit = bridge.views.find(ev.webViewId);
+                        if (vit != bridge.views.end()) {
+                            vit->second.url = urlStr;
+                            vit->second.isLoading = true;
+                        }
+                        bridge.hostCommands.push_back({ev.webViewId, 0, "loadUrl", urlStr, ""});
+                    }
+                }
+                delivered = true;
+            }
+        } else if ((ev.type == "scriptMessage" && ev.arg1 == "__hm_js_alert") || ev.type == "jsAlert") {
+            std::string msg = (ev.type == "jsAlert") ? ev.arg1 : std::string();
+            if (ev.type == "scriptMessage") {
+                void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+                if (bodyObj && GuestRespondsTo(calls, bodyObj, "objectForKey:")) {
+                    msg = GuestNSStringToUtf8(calls,
+                        calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "message")));
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                "JS alert id=%{public}u msg=%{public}s", ev.webViewId, msg.c_str());
+            void *uiDel = calls.callObject(wv, "UIDelegate");
+            void *globalIsa = GuestDlsym("_NSConcreteGlobalBlock");
+            if (uiDel && globalIsa &&
+                GuestRespondsTo(calls, uiDel, "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:")) {
+                static JsAlertCompletionBlock sAlertBlk {
+                    nullptr, (1u << 28), 0, &JsAlertCompletionInvoke, &gJsAlertDesc
+                };
+                sAlertBlk.isa = globalIsa;
+                std::string curUrl;
+                {
+                    auto &bridge = session.webViewBridge;
+                    std::lock_guard<std::mutex> lock(bridge.mutex);
+                    auto vit = bridge.views.find(ev.webViewId);
+                    if (vit != bridge.views.end()) curUrl = vit->second.url;
+                }
+                void *frameInfo = CreateGuestFrameInfo(calls, wv, curUrl);
+                using AlertFn = void (*)(void *, void *, void *, void *, void *, void *);
+                if (void *imp = calls.lookup(uiDel,
+                        "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:")) {
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<AlertFn>(imp)(
+                        uiDel,
+                        calls.selector("webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"),
+                        wv, Utf8ToGuestNSString(calls, msg), frameInfo, &sAlertBlk);
+                }
+                if (frameInfo) calls.callObject(frameInfo, "release");
+            } else {
+                PresentFallbackAlertInGuest(calls, wv, msg);
+            }
+            delivered = true;
+        } else if ((ev.type == "scriptMessage" && ev.arg1 == "__hm_js_confirm") || ev.type == "jsConfirm") {
+            std::string msg = (ev.type == "jsConfirm") ? ev.arg1 : std::string();
+            if (ev.type == "scriptMessage") {
+                void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+                if (bodyObj && GuestRespondsTo(calls, bodyObj, "objectForKey:")) {
+                    msg = GuestNSStringToUtf8(calls,
+                        calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "message")));
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                "JS confirm id=%{public}u msg=%{public}s", ev.webViewId, msg.c_str());
+            void *uiDel = calls.callObject(wv, "UIDelegate");
+            void *globalIsa = GuestDlsym("_NSConcreteGlobalBlock");
+            if (uiDel && globalIsa &&
+                GuestRespondsTo(calls, uiDel, "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:")) {
+                static JsConfirmCompletionBlock sConfirmBlk {
+                    nullptr, (1u << 28), 0, &JsConfirmCompletionInvoke, &gJsConfirmDesc
+                };
+                sConfirmBlk.isa = globalIsa;
+                std::string curUrl;
+                {
+                    auto &bridge = session.webViewBridge;
+                    std::lock_guard<std::mutex> lock(bridge.mutex);
+                    auto vit = bridge.views.find(ev.webViewId);
+                    if (vit != bridge.views.end()) curUrl = vit->second.url;
+                }
+                void *frameInfo = CreateGuestFrameInfo(calls, wv, curUrl);
+                using ConfirmFn = void (*)(void *, void *, void *, void *, void *, void *);
+                if (void *imp = calls.lookup(uiDel,
+                        "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:")) {
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<ConfirmFn>(imp)(
+                        uiDel,
+                        calls.selector("webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"),
+                        wv, Utf8ToGuestNSString(calls, msg), frameInfo, &sConfirmBlk);
+                }
+                if (frameInfo) calls.callObject(frameInfo, "release");
+            }
+            delivered = true;
+        } else if ((ev.type == "scriptMessage" && ev.arg1 == "__hm_js_prompt") || ev.type == "jsPrompt") {
+            std::string prompt = (ev.type == "jsPrompt") ? ev.arg1 : std::string();
+            std::string defText = (ev.type == "jsPrompt") ? ev.arg2 : std::string();
+            if (ev.type == "scriptMessage") {
+                void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+                if (bodyObj && GuestRespondsTo(calls, bodyObj, "objectForKey:")) {
+                    prompt = GuestNSStringToUtf8(calls,
+                        calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "message")));
+                    defText = GuestNSStringToUtf8(calls,
+                        calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "defaultText")));
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                "JS prompt id=%{public}u msg=%{public}s default=%{public}s",
+                ev.webViewId, prompt.c_str(), defText.c_str());
+            void *uiDel = calls.callObject(wv, "UIDelegate");
+            void *globalIsa = GuestDlsym("_NSConcreteGlobalBlock");
+            if (uiDel && globalIsa &&
+                GuestRespondsTo(calls, uiDel, "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:")) {
+                static JsPromptCompletionBlock sPromptBlk {
+                    nullptr, (1u << 28), 0, &JsPromptCompletionInvoke, &gJsPromptDesc
+                };
+                sPromptBlk.isa = globalIsa;
+                std::string curUrl;
+                {
+                    auto &bridge = session.webViewBridge;
+                    std::lock_guard<std::mutex> lock(bridge.mutex);
+                    auto vit = bridge.views.find(ev.webViewId);
+                    if (vit != bridge.views.end()) curUrl = vit->second.url;
+                }
+                void *frameInfo = CreateGuestFrameInfo(calls, wv, curUrl);
+                using PromptFn = void (*)(void *, void *, void *, void *, void *, void *, void *);
+                if (void *imp = calls.lookup(uiDel,
+                        "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:")) {
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<PromptFn>(imp)(
+                        uiDel,
+                        calls.selector("webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"),
+                        wv, Utf8ToGuestNSString(calls, prompt), Utf8ToGuestNSString(calls, defText), frameInfo, &sPromptBlk);
+                }
+                if (frameInfo) calls.callObject(frameInfo, "release");
             }
             delivered = true;
         } else if (ev.type == "scriptMessage" && ev.arg1 == "__hm_nav_action") {
@@ -1759,9 +2548,17 @@ std::string PollSessionWebViewsJson(GuestSessionState &session)
     for (const auto &[id, rec] : bridge.views) {
         if (!firstView) out.push_back(',');
         firstView = false;
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "{\"id\":%u,\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,\"visible\":%s,\"handlers\":[",
-            id, rec.x, rec.y, rec.width, rec.height, rec.visible ? "true" : "false");
+        WebViewZOrderState zState {};
+        {
+            std::lock_guard<std::mutex> zlock(gWebViewZStateMutex);
+            auto zit = gWebViewZState.find(id);
+            if (zit != gWebViewZState.end()) zState = zit->second;
+        }
+        char buf[224];
+        std::snprintf(buf, sizeof(buf),
+            "{\"id\":%u,\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,\"visible\":%s,\"zOrder\":%d,\"occluded\":%s,\"handlers\":[",
+            id, rec.x, rec.y, rec.width, rec.height, rec.visible ? "true" : "false",
+            zState.zOrder, zState.occluded ? "true" : "false");
         out += buf;
         for (size_t i = 0; i < rec.handlerNames.size(); ++i) {
             if (i) out.push_back(',');
@@ -1773,17 +2570,7 @@ std::string PollSessionWebViewsJson(GuestSessionState &session)
             AppendJsonEscaped(out, rec.customSchemes[i]);
         }
         out += "],\"userScripts\":[";
-        static const std::string kNavInterceptScript =
-            "(function(){if(window.__hmNavHooked)return;window.__hmNavHooked=1;"
-            "document.addEventListener('click',function(e){"
-            "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
-            "if(!a)return;var h=a.getAttribute('href');"
-            "if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
-            "if(window.__hmBridge&&window.__hmBridge.post){"
-            "e.preventDefault();e.stopPropagation();"
-            "window.__hmBridge.post('__hm_nav_action',JSON.stringify({url:a.href}));"
-            "}},true);})();";
-        AppendJsonEscaped(out, kNavInterceptScript);
+        AppendJsonEscaped(out, GetNavAndDialogShimScript());
         for (size_t i = 0; i < rec.userScripts.size(); ++i) {
             out.push_back(',');
             AppendJsonEscaped(out, rec.userScripts[i]);
@@ -1856,17 +2643,6 @@ std::string PollSimulatorWebViewsJson()
     }
     if (sessions.empty()) return {};
 
-    static const std::string kNavInterceptScript =
-        "(function(){if(window.__hmNavHooked)return;window.__hmNavHooked=1;"
-        "document.addEventListener('click',function(e){"
-        "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
-        "if(!a)return;var h=a.getAttribute('href');"
-        "if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
-        "if(window.__hmBridge&&window.__hmBridge.post){"
-        "e.preventDefault();e.stopPropagation();"
-        "window.__hmBridge.post('__hm_nav_action',JSON.stringify({url:a.href}));"
-        "}},true);})();";
-
     std::string viewsOut;
     std::string cmdsOut;
     bool firstView = true;
@@ -1878,9 +2654,17 @@ std::string PollSimulatorWebViewsJson()
         for (const auto &[id, rec] : bridge.views) {
             if (!firstView) viewsOut.push_back(',');
             firstView = false;
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "{\"id\":%u,\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,\"visible\":%s,\"handlers\":[",
-                id, rec.x, rec.y, rec.width, rec.height, rec.visible ? "true" : "false");
+            WebViewZOrderState zState {};
+            {
+                std::lock_guard<std::mutex> zlock(gWebViewZStateMutex);
+                auto zit = gWebViewZState.find(id);
+                if (zit != gWebViewZState.end()) zState = zit->second;
+            }
+            char buf[224];
+            std::snprintf(buf, sizeof(buf),
+                "{\"id\":%u,\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f,\"visible\":%s,\"zOrder\":%d,\"occluded\":%s,\"handlers\":[",
+                id, rec.x, rec.y, rec.width, rec.height, rec.visible ? "true" : "false",
+                zState.zOrder, zState.occluded ? "true" : "false");
             viewsOut += buf;
             for (size_t i = 0; i < rec.handlerNames.size(); ++i) {
                 if (i) viewsOut.push_back(',');
@@ -1892,7 +2676,7 @@ std::string PollSimulatorWebViewsJson()
                 AppendJsonEscaped(viewsOut, rec.customSchemes[i]);
             }
             viewsOut += "],\"userScripts\":[";
-            AppendJsonEscaped(viewsOut, kNavInterceptScript);
+            AppendJsonEscaped(viewsOut, GetNavAndDialogShimScript());
             for (size_t i = 0; i < rec.userScripts.size(); ++i) {
                 viewsOut.push_back(',');
                 AppendJsonEscaped(viewsOut, rec.userScripts[i]);

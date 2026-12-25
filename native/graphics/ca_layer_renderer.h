@@ -10,11 +10,15 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext,
 
 using HmVkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
     uint64_t texture, uint32_t width, uint32_t height);
+extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+    uint32_t pixelWidth, uint32_t pixelHeight, double logicalWidth, double logicalHeight,
+    HmVkSwapchainPresentFn presentFn, char *error, size_t errorSize);
 extern "C" bool hm_ca_renderer_present_current_target_to_swapchain(
     uint32_t width, uint32_t height, HmVkSwapchainPresentFn presentFn);
 extern "C" bool hm_ca_renderer_register_default_metal_device();
 extern "C" bool hm_ca_renderer_flush_metal_layers();
 extern "C" void hm_ca_renderer_cleanup_session();
+extern "C" void hm_ca_renderer_abort_current_frame();
 extern "C" bool hm_ca_renderer_supports_native_liquid_glass();
 
 struct HmGlassDescriptor {

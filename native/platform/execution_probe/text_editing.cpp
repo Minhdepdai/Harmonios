@@ -578,10 +578,140 @@ void ClampSessionSelection(GuestSessionState &session, const GuestSceneCalls &ca
     }
 }
 
+void NotifyEditingChanged(const GuestSceneCalls &calls, void *target);
+
+bool IsGuestKindOfClass(const GuestSceneCalls &calls, void *obj, const char *clsName)
+{
+    if (!obj || !clsName) return false;
+    void *cls = calls.getClass(clsName);
+    if (!cls) return false;
+    void *imp = calls.lookup(obj, "isKindOfClass:");
+    if (!imp) return false;
+    SyncCurrentGuestX18();
+    using IsKindFn = bool (*)(void *, void *, void *);
+    return reinterpret_cast<IsKindFn>(imp)(obj, calls.selector("isKindOfClass:"), cls);
+}
+
+bool IsTextViewTarget(const GuestSceneCalls &calls, void *target)
+{
+    return IsGuestKindOfClass(calls, target, "UITextView");
+}
+
+void *FindEnclosingSearchBar(const GuestSceneCalls &calls, void *view)
+{
+    if (!view) return nullptr;
+    void *searchBarCls = calls.getClass("UISearchBar");
+    if (!searchBarCls) return nullptr;
+    void *cur = view;
+    for (int depth = 0; cur && depth < 12; ++depth) {
+        if (void *imp = calls.lookup(cur, "isKindOfClass:")) {
+            SyncCurrentGuestX18();
+            using IsKindFn = bool (*)(void *, void *, void *);
+            if (reinterpret_cast<IsKindFn>(imp)(cur, calls.selector("isKindOfClass:"), searchBarCls)) {
+                return cur;
+            }
+        }
+        cur = calls.callObject(cur, "superview");
+    }
+    return nullptr;
+}
+
+void PostTextNotification(const GuestSceneCalls &calls, const char *name, void *object, void *userInfo)
+{
+    void *ncCls = calls.getClass("NSNotificationCenter");
+    void *nc = ncCls ? calls.callObject(ncCls, "defaultCenter") : nullptr;
+    void *nameStr = MakeNSString(calls, name);
+    if (!nc || !nameStr) return;
+    sigjmp_buf notifJump {};
+    auto *savedProbe = activeProbe;
+    activeProbe = &notifJump;
+    if (sigsetjmp(notifJump, 1) == 0) {
+        if (userInfo && calls.lookup(nc, "postNotificationName:object:userInfo:")) {
+            calls.callObjects(nc, "postNotificationName:object:userInfo:", nameStr, object, userInfo);
+        } else {
+            calls.callObjects(nc, "postNotificationName:object:", nameStr, object);
+        }
+    }
+    activeProbe = savedProbe;
+}
+
+void *MakeCGRectNSValue(const GuestSceneCalls &calls, CGRect rect)
+{
+    void *valCls = calls.getClass("NSValue");
+    if (!valCls) return nullptr;
+    if (void *imp = calls.lookup(valCls, "valueWithCGRect:")) {
+        SyncCurrentGuestX18();
+        using ValRectFn = void *(*)(void *, void *, CGRect);
+        return reinterpret_cast<ValRectFn>(imp)(valCls, calls.selector("valueWithCGRect:"), rect);
+    }
+    if (void *imp = calls.lookup(valCls, "valueWithBytes:objCType:")) {
+        SyncCurrentGuestX18();
+        using ValBytesFn = void *(*)(void *, void *, const void *, const char *);
+        return reinterpret_cast<ValBytesFn>(imp)(
+            valCls, calls.selector("valueWithBytes:objCType:"), &rect, "{CGRect={CGPoint=dd}{CGSize=dd}}");
+    }
+    return nullptr;
+}
+
+void *BuildKeyboardUserInfo(const GuestSceneCalls &calls, CGRect beginRect, CGRect endRect)
+{
+    void *dictCls = calls.getClass("NSMutableDictionary");
+    void *dict = dictCls ? calls.callObject(dictCls, "dictionary") : nullptr;
+    if (!dict) return nullptr;
+    if (void *v = MakeCGRectNSValue(calls, beginRect)) {
+        calls.callObjects(dict, "setObject:forKey:", v, MakeNSString(calls, "UIKeyboardFrameBeginUserInfoKey"));
+    }
+    if (void *v = MakeCGRectNSValue(calls, endRect)) {
+        calls.callObjects(dict, "setObject:forKey:", v, MakeNSString(calls, "UIKeyboardFrameEndUserInfoKey"));
+    }
+    if (void *numCls = calls.getClass("NSNumber")) {
+        if (void *impDbl = calls.lookup(numCls, "numberWithDouble:")) {
+            SyncCurrentGuestX18();
+            using DblFn = void *(*)(void *, void *, double);
+            if (void *dur = reinterpret_cast<DblFn>(impDbl)(numCls, calls.selector("numberWithDouble:"), 0.25)) {
+                calls.callObjects(dict, "setObject:forKey:", dur,
+                    MakeNSString(calls, "UIKeyboardAnimationDurationUserInfoKey"));
+            }
+        }
+        if (void *impInt = calls.lookup(numCls, "numberWithInteger:")) {
+            SyncCurrentGuestX18();
+            using IntFn = void *(*)(void *, void *, int64_t);
+            if (void *curve = reinterpret_cast<IntFn>(impInt)(numCls, calls.selector("numberWithInteger:"), 7)) {
+                calls.callObjects(dict, "setObject:forKey:", curve,
+                    MakeNSString(calls, "UIKeyboardAnimationCurveUserInfoKey"));
+            }
+        }
+        if (void *impBool = calls.lookup(numCls, "numberWithBool:")) {
+            SyncCurrentGuestX18();
+            using BoolFn = void *(*)(void *, void *, bool);
+            if (void *isLocal = reinterpret_cast<BoolFn>(impBool)(numCls, calls.selector("numberWithBool:"), true)) {
+                calls.callObjects(dict, "setObject:forKey:", isLocal,
+                    MakeNSString(calls, "UIKeyboardIsLocalUserInfoKey"));
+            }
+        }
+    }
+    return dict;
+}
+
 void NotifyEditingChanged(const GuestSceneCalls &calls, void *target)
 {
-    if (target && calls.lookup(target, "sendActionsForControlEvents:")) {
+    if (!target) return;
+    if (calls.lookup(target, "sendActionsForControlEvents:")) {
         calls.callObjects(target, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 17));
+    }
+    if (IsTextViewTarget(calls, target)) {
+        void *delegate = calls.callObject(target, "delegate");
+        if (delegate && calls.lookup(delegate, "textViewDidChange:")) {
+            calls.callObjects(delegate, "textViewDidChange:", target);
+        }
+        PostTextNotification(calls, "UITextViewTextDidChangeNotification", target, nullptr);
+    }
+    if (void *searchBar = FindEnclosingSearchBar(calls, target)) {
+        void *sbDel = calls.callObject(searchBar, "delegate");
+        if (sbDel && calls.lookup(sbDel, "searchBar:textDidChange:")) {
+            void *curText = GetTargetTextObject(calls, target);
+            calls.callObjects(sbDel, "searchBar:textDidChange:", searchBar, curText);
+        }
     }
 }
 
@@ -597,6 +727,7 @@ void SetTargetTextAndNotify(const GuestSceneCalls &calls, void *target, void *ne
 void BeginFocusOnTarget(GuestSessionState &session, const GuestSceneCalls &calls, void *window, void *targetView)
 {
     if (session.guestTextTarget == targetView) return;
+    hm::probe::EnsureDummyInputView(session, calls, targetView);
     void *previous = session.guestTextTarget;
     session.guestTextTarget = calls.callObject(targetView, "retain");
     {
@@ -614,14 +745,28 @@ void BeginFocusOnTarget(GuestSessionState &session, const GuestSceneCalls &calls
     session.textCursorOffset = GetTextLength(calls, targetView);
     session.textSelectStart = session.textCursorOffset;
     session.textSelectEnd = session.textCursorOffset;
+    session.hasMarkedText = false;
+    session.markedTextStart = 0;
+    session.markedTextLength = 0;
     void *delegate = calls.callObject(targetView, "delegate");
-    if (delegate && calls.lookup(delegate, "textFieldDidBeginEditing:")) {
+    if (IsTextViewTarget(calls, targetView)) {
+        if (delegate && calls.lookup(delegate, "textViewDidBeginEditing:")) {
+            calls.callObjects(delegate, "textViewDidBeginEditing:", targetView);
+        }
+        PostTextNotification(calls, "UITextViewTextDidBeginEditingNotification", targetView, nullptr);
+    } else if (delegate && calls.lookup(delegate, "textFieldDidBeginEditing:")) {
         calls.callObjects(delegate, "textFieldDidBeginEditing:", targetView);
+    }
+    if (void *searchBar = FindEnclosingSearchBar(calls, targetView)) {
+        void *sbDel = calls.callObject(searchBar, "delegate");
+        if (sbDel && calls.lookup(sbDel, "searchBarTextDidBeginEditing:")) {
+            calls.callObjects(sbDel, "searchBarTextDidBeginEditing:", searchBar);
+        }
     }
     if (calls.lookup(targetView, "sendActionsForControlEvents:")) {
         calls.callObjects(targetView, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 16));
     }
-    (void)window;
+    PostHostKeyboardNotification(session, calls, window, true);
 }
 
 const char *ActionTitle(int32_t action)
@@ -989,23 +1134,129 @@ void SyncTextEditingVisuals(GuestSessionState &session, const GuestSceneCalls &c
     }
 }
 
+void PostHostKeyboardNotification(GuestSessionState &session, const GuestSceneCalls &calls,
+    void *window, bool showing)
+{
+    if (session.fullSimulatorProcess.load(std::memory_order_acquire)) return;
+    void *win = window ? window : reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    CGRect winBounds = win ? GetRectProp(calls, win, "bounds") : CGRect{0.0, 0.0, 390.0, 844.0};
+    if (!std::isfinite(winBounds.width) || winBounds.width < 100.0) winBounds.width = 390.0;
+    if (!std::isfinite(winBounds.height) || winBounds.height < 100.0) winBounds.height = 844.0;
+
+    if (showing) {
+        const double safeBottom = session.g_safeBottom.load(std::memory_order_acquire);
+        const double kbdH = (std::isfinite(safeBottom) && safeBottom > 80.0 && safeBottom < winBounds.height * 0.8)
+            ? safeBottom
+            : std::clamp(winBounds.height * 0.35, 220.0, 320.0);
+        if (session.hostKeyboardVisible && std::fabs(session.hostKeyboardHeight - kbdH) < 1.0) {
+            return;
+        }
+        const CGRect beginRect = session.hostKeyboardVisible
+            ? CGRect{0.0, std::max(0.0, winBounds.height - session.hostKeyboardHeight), winBounds.width, session.hostKeyboardHeight}
+            : CGRect{0.0, winBounds.height, winBounds.width, kbdH};
+        const CGRect endRect{0.0, std::max(0.0, winBounds.height - kbdH), winBounds.width, kbdH};
+        void *userInfo = BuildKeyboardUserInfo(calls, beginRect, endRect);
+        session.hostKeyboardVisible = true;
+        session.hostKeyboardHeight = kbdH;
+        PostTextNotification(calls, "UIKeyboardWillShowNotification", nullptr, userInfo);
+        PostTextNotification(calls, "UIKeyboardWillChangeFrameNotification", nullptr, userInfo);
+        PostTextNotification(calls, "UIKeyboardDidShowNotification", nullptr, userInfo);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+            "Posted UIKeyboardWillShow height=%{public}.1f safeBottom=%{public}.1f win=%.0fx%.0f",
+            kbdH, safeBottom, winBounds.width, winBounds.height);
+    } else {
+        if (!session.hostKeyboardVisible) return;
+        const double kbdH = session.hostKeyboardHeight > 0.0 ? session.hostKeyboardHeight : 280.0;
+        const CGRect beginRect{0.0, std::max(0.0, winBounds.height - kbdH), winBounds.width, kbdH};
+        const CGRect endRect{0.0, winBounds.height, winBounds.width, kbdH};
+        void *userInfo = BuildKeyboardUserInfo(calls, beginRect, endRect);
+        session.hostKeyboardVisible = false;
+        session.hostKeyboardHeight = 0.0;
+        PostTextNotification(calls, "UIKeyboardWillHideNotification", nullptr, userInfo);
+        PostTextNotification(calls, "UIKeyboardDidHideNotification", nullptr, userInfo);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+            "Posted UIKeyboardWillHide prevHeight=%{public}.1f", kbdH);
+    }
+}
+
+void NotifySearchBarButtonIfApplicable(const GuestSceneCalls &calls, void *target, bool isCancel)
+{
+    void *searchBar = FindEnclosingSearchBar(calls, target);
+    if (!searchBar) return;
+    void *sbDel = calls.callObject(searchBar, "delegate");
+    if (!sbDel) return;
+    if (isCancel) {
+        if (calls.lookup(sbDel, "searchBarCancelButtonClicked:")) {
+            calls.callObjects(sbDel, "searchBarCancelButtonClicked:", searchBar);
+        }
+    } else {
+        if (calls.lookup(sbDel, "searchBarSearchButtonClicked:")) {
+            calls.callObjects(sbDel, "searchBarSearchButtonClicked:", searchBar);
+        }
+    }
+}
+
+void NotifyTextTargetDidEndEditing(GuestSessionState &session, const GuestSceneCalls &calls, void *target)
+{
+    if (!target) return;
+    if (session.hasMarkedText) {
+        if (calls.lookup(target, "unmarkText")) {
+            calls.callObject(target, "unmarkText");
+        }
+        session.hasMarkedText = false;
+        session.markedTextStart = 0;
+        session.markedTextLength = 0;
+    }
+    void *prevDelegate = calls.callObject(target, "delegate");
+    if (calls.lookup(target, "sendActionsForControlEvents:")) {
+        calls.callObjects(target, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 18));
+    }
+    if (IsTextViewTarget(calls, target)) {
+        if (prevDelegate && calls.lookup(prevDelegate, "textViewDidEndEditing:")) {
+            calls.callObjects(prevDelegate, "textViewDidEndEditing:", target);
+        }
+        PostTextNotification(calls, "UITextViewTextDidEndEditingNotification", target, nullptr);
+    } else if (prevDelegate && calls.lookup(prevDelegate, "textFieldDidEndEditing:reason:")) {
+        SyncCurrentGuestX18();
+        using EndWithReason = void (*)(void *, void *, void *, int64_t);
+        reinterpret_cast<EndWithReason>(calls.lookup(prevDelegate, "textFieldDidEndEditing:reason:"))(
+            prevDelegate, calls.selector("textFieldDidEndEditing:reason:"), target, 0);
+    } else if (prevDelegate && calls.lookup(prevDelegate, "textFieldDidEndEditing:")) {
+        calls.callObjects(prevDelegate, "textFieldDidEndEditing:", target);
+    }
+    if (void *searchBar = FindEnclosingSearchBar(calls, target)) {
+        void *sbDel = calls.callObject(searchBar, "delegate");
+        if (sbDel && calls.lookup(sbDel, "searchBarTextDidEndEditing:")) {
+            calls.callObjects(sbDel, "searchBarTextDidEndEditing:", searchBar);
+        }
+    }
+}
+
+bool HandleSearchBarCancelTouchIfApplicable(GuestSessionState &session, const GuestSceneCalls &calls,
+    void *tappedView)
+{
+    if (!tappedView || !session.guestTextTarget) return false;
+    void *activeSearchBar = FindEnclosingSearchBar(calls, session.guestTextTarget);
+    if (!activeSearchBar) return false;
+    void *tappedSearchBar = FindEnclosingSearchBar(calls, tappedView);
+    if (tappedSearchBar != activeSearchBar) return false;
+    if (IsGuestKindOfClass(calls, tappedView, "UIButton") ||
+        IsGuestKindOfClass(calls, tappedView, "UIControl")) {
+        NotifySearchBarButtonIfApplicable(calls, session.guestTextTarget, /*isCancel=*/true);
+        return true;
+    }
+    return false;
+}
+
 void EndHostTextEditing(GuestSessionState &session, const GuestSceneCalls &calls, void *previous)
 {
     ClearTextEditingVisuals(session, calls);
     if (!previous) return;
-    void *prevDelegate = calls.callObject(previous, "delegate");
-    if (calls.lookup(previous, "sendActionsForControlEvents:")) {
-        calls.callObjects(previous, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 18));
-    }
-    if (prevDelegate && calls.lookup(prevDelegate, "textFieldDidEndEditing:reason:")) {
-        SyncCurrentGuestX18();
-        using EndWithReason = void (*)(void *, void *, void *, int64_t);
-        reinterpret_cast<EndWithReason>(calls.lookup(prevDelegate, "textFieldDidEndEditing:reason:"))(
-            prevDelegate, calls.selector("textFieldDidEndEditing:reason:"), previous, 0);
-    } else if (prevDelegate && calls.lookup(prevDelegate, "textFieldDidEndEditing:")) {
-        calls.callObjects(prevDelegate, "textFieldDidEndEditing:", previous);
-    }
+    NotifyTextTargetDidEndEditing(session, calls, previous);
     calls.callObject(previous, "release");
+    if (!session.guestTextTarget) {
+        PostHostKeyboardNotification(session, calls, nullptr, false);
+    }
 }
 
 bool HandleTextEditMenuTouch(GuestSessionState &session, const GuestSceneCalls &calls,
@@ -1152,17 +1403,97 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
         if (event.operation == 0) {
             void *insertNs = MakeNSString(calls, event.text.c_str());
             if (insertNs) calls.callObjects(target, "insertText:", insertNs);
+            session.hasMarkedText = false;
+            session.markedTextLength = 0;
         } else if (event.operation == 1) {
             int32_t remaining = std::max<int32_t>(event.count, 1);
             for (int32_t i = 0; i < remaining; ++i) {
                 calls.callObject(target, "deleteBackward");
             }
+        } else if (event.operation == 4) {
+            void *markedNs = MakeNSString(calls, event.text.c_str());
+            const uint64_t markedLen = markedNs ? calls.callCount(markedNs, "length") : 0;
+            if (void *imp = calls.lookup(target, "setMarkedText:selectedRange:")) {
+                const uint64_t selLoc = (event.count >= 0 && static_cast<uint64_t>(event.count) <= markedLen)
+                    ? static_cast<uint64_t>(event.count) : markedLen;
+                SyncCurrentGuestX18();
+                using SetMarkedFn = void (*)(void *, void *, void *, NSRange);
+                reinterpret_cast<SetMarkedFn>(imp)(
+                    target, calls.selector("setMarkedText:selectedRange:"), markedNs, NSRange{selLoc, 0});
+                session.hasMarkedText = (markedLen > 0);
+            }
+        } else if (event.operation == 5) {
+            if (calls.lookup(target, "unmarkText")) {
+                calls.callObject(target, "unmarkText");
+            }
+            session.hasMarkedText = false;
+            session.markedTextLength = 0;
         }
         return;
     }
 
     HideTextEditMenu(session, calls);
     ClampSessionSelection(session, calls);
+
+    if (event.operation == 4) {
+        void *markedNs = MakeNSString(calls, event.text.c_str());
+        const uint64_t markedLen = markedNs ? calls.callCount(markedNs, "length") : 0;
+        const uint64_t selLoc = (event.count >= 0 && static_cast<uint64_t>(event.count) <= markedLen)
+            ? static_cast<uint64_t>(event.count) : markedLen;
+        if (void *imp = calls.lookup(target, "setMarkedText:selectedRange:")) {
+            SyncCurrentGuestX18();
+            using SetMarkedFn = void (*)(void *, void *, void *, NSRange);
+            reinterpret_cast<SetMarkedFn>(imp)(
+                target, calls.selector("setMarkedText:selectedRange:"), markedNs, NSRange{selLoc, 0});
+            NotifyEditingChanged(calls, target);
+            session.hasMarkedText = (markedLen > 0);
+            session.markedTextLength = 0; // native UITextInput tracks range
+            const uint64_t newLen = GetTextLength(calls, target);
+            session.textCursorOffset = std::min(session.textCursorOffset + markedLen, newLen);
+            session.textSelectStart = session.textCursorOffset;
+            session.textSelectEnd = session.textCursorOffset;
+            SyncTextEditingVisuals(session, calls, window);
+            return;
+        }
+        void *textObj = GetTargetTextObject(calls, target);
+        const uint64_t textLen = textObj ? calls.callCount(textObj, "length") : 0;
+        uint64_t start = session.hasMarkedText
+            ? std::min(session.markedTextStart, textLen)
+            : ((session.textSelectStart < session.textSelectEnd) ? session.textSelectStart : session.textCursorOffset);
+        uint64_t len = session.hasMarkedText
+            ? std::min(session.markedTextLength, textLen - start)
+            : ((session.textSelectStart < session.textSelectEnd) ? (session.textSelectEnd - session.textSelectStart) : 0);
+        void *updated = ReplaceCharsInRange(calls, textObj, NSRange{start, len}, markedNs ? markedNs : MakeNSString(calls, ""));
+        SetTargetTextAndNotify(calls, target, updated);
+        session.hasMarkedText = (markedLen > 0);
+        session.markedTextStart = start;
+        session.markedTextLength = markedLen;
+        session.textCursorOffset = start + selLoc;
+        session.textSelectStart = session.textCursorOffset;
+        session.textSelectEnd = session.textCursorOffset;
+        SyncUiTextInputSelection(calls, target, session.textCursorOffset, session.textCursorOffset);
+        SyncTextEditingVisuals(session, calls, window);
+        return;
+    }
+
+    if (event.operation == 5) {
+        if (calls.lookup(target, "unmarkText")) {
+            calls.callObject(target, "unmarkText");
+        }
+        if (session.hasMarkedText && session.markedTextLength > 0) {
+            const uint64_t endPos = std::min(session.markedTextStart + session.markedTextLength, GetTextLength(calls, target));
+            session.textCursorOffset = endPos;
+            session.textSelectStart = endPos;
+            session.textSelectEnd = endPos;
+        }
+        session.hasMarkedText = false;
+        session.markedTextStart = 0;
+        session.markedTextLength = 0;
+        NotifyEditingChanged(calls, target);
+        SyncUiTextInputSelection(calls, target, session.textCursorOffset, session.textCursorOffset);
+        SyncTextEditingVisuals(session, calls, window);
+        return;
+    }
 
     void *textObj = GetTargetTextObject(calls, target);
     const uint64_t textLen = textObj ? calls.callCount(textObj, "length") : 0;
@@ -1173,8 +1504,22 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
         void *insertNs = MakeNSString(calls, event.text.c_str());
         if (!insertNs) return;
         const uint64_t insertLen = calls.callCount(insertNs, "length");
-        if (atEnd) {
+        if (session.hasMarkedText && session.markedTextLength > 0) {
+            const uint64_t mStart = std::min(session.markedTextStart, textLen);
+            const uint64_t mLen = std::min(session.markedTextLength, textLen - mStart);
+            void *updated = ReplaceCharsInRange(calls, textObj, NSRange{mStart, mLen}, insertNs);
+            SetTargetTextAndNotify(calls, target, updated);
+            session.hasMarkedText = false;
+            session.markedTextStart = 0;
+            session.markedTextLength = 0;
+            session.textCursorOffset = mStart + insertLen;
+            session.textSelectStart = session.textCursorOffset;
+            session.textSelectEnd = session.textCursorOffset;
+        } else if (atEnd) {
             calls.callObjects(target, "insertText:", insertNs);
+            session.hasMarkedText = false;
+            session.markedTextStart = 0;
+            session.markedTextLength = 0;
             NotifyEditingChanged(calls, target);
             const uint64_t newLen = GetTextLength(calls, target);
             session.textCursorOffset = newLen;
@@ -1185,6 +1530,9 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
             const uint64_t end = hasSelection ? session.textSelectEnd : session.textCursorOffset;
             void *updated = ReplaceCharsInRange(calls, textObj, NSRange{start, end - start}, insertNs);
             SetTargetTextAndNotify(calls, target, updated);
+            session.hasMarkedText = false;
+            session.markedTextStart = 0;
+            session.markedTextLength = 0;
             session.textCursorOffset = start + insertLen;
             session.textSelectStart = session.textCursorOffset;
             session.textSelectEnd = session.textCursorOffset;
@@ -1196,7 +1544,20 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
 
     if (event.operation == 1) {
         int32_t remaining = std::max<int32_t>(event.count, 1);
-        if (hasSelection) {
+        if (session.hasMarkedText && session.markedTextLength > 0) {
+            const uint64_t mStart = std::min(session.markedTextStart, textLen);
+            const uint64_t mLen = std::min(session.markedTextLength, textLen - mStart);
+            void *updated = ReplaceCharsInRange(calls, textObj, NSRange{mStart, mLen}, MakeNSString(calls, ""));
+            SetTargetTextAndNotify(calls, target, updated);
+            session.hasMarkedText = false;
+            session.markedTextStart = 0;
+            session.markedTextLength = 0;
+            session.textCursorOffset = mStart;
+            session.textSelectStart = mStart;
+            session.textSelectEnd = mStart;
+            remaining -= 1;
+            textObj = GetTargetTextObject(calls, target);
+        } else if (hasSelection) {
             void *updated = ReplaceCharsInRange(
                 calls, textObj, NSRange{session.textSelectStart, session.textSelectEnd - session.textSelectStart},
                 MakeNSString(calls, ""));
@@ -1234,6 +1595,21 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
         }
         SyncUiTextInputSelection(calls, target, session.textCursorOffset, session.textCursorOffset);
         SyncTextEditingVisuals(session, calls, window);
+    }
+}
+
+void EnsureDummyInputView(GuestSessionState &session, const GuestSceneCalls &calls, void *targetView)
+{
+    if (!targetView || session.fullSimulatorProcess.load(std::memory_order_acquire)) return;
+    if (calls.lookup(targetView, "setInputView:") && !calls.callObject(targetView, "inputView")) {
+        void *uiViewCls = calls.getClass("UIView");
+        if (uiViewCls) {
+            void *dummyInput = calls.callObject(calls.callObject(uiViewCls, "alloc"), "init");
+            if (dummyInput) {
+                calls.callObjects(targetView, "setInputView:", dummyInput);
+                calls.callObject(dummyInput, "release");
+            }
+        }
     }
 }
 

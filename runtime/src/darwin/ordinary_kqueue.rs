@@ -42,6 +42,139 @@ const EVFILT_MEMORYSTATUS: i16 = -14;
 const NOTE_TRIGGER: u32 = 0x0100_0000;
 const KEVENT_FLAG_IMMEDIATE: u32 = 0x0001;
 
+pub(crate) const NOTE_LOWAT: u32 = 0x0000_0001;
+
+pub(crate) const NOTE_DELETE: u32 = 0x0000_0001;
+pub(crate) const NOTE_WRITE: u32 = 0x0000_0002;
+pub(crate) const NOTE_EXTEND: u32 = 0x0000_0004;
+pub(crate) const NOTE_ATTRIB: u32 = 0x0000_0008;
+pub(crate) const NOTE_LINK: u32 = 0x0000_0010;
+#[allow(dead_code)]
+pub(crate) const NOTE_RENAME: u32 = 0x0000_0020;
+#[allow(dead_code)]
+pub(crate) const NOTE_REVOKE: u32 = 0x0000_0040;
+
+pub(crate) const NOTE_MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x0000_0001;
+pub(crate) const NOTE_MEMORYSTATUS_PRESSURE_WARN: u32 = 0x0000_0002;
+pub(crate) const NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x0000_0004;
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub(crate) struct VnodeSnapshot {
+    pub valid: bool,
+    pub size: u64,
+    pub nlink: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+pub(crate) fn snapshot_vnode(process: &Process, guest_fd: u32) -> Option<VnodeSnapshot> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+    let lease = process
+        .files
+        .lease(guest_fd, process.host_context, process.close)?;
+    let host_fd = lease.host();
+    if host_fd < 0 {
+        return None;
+    }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(host_fd) });
+    let meta = file.metadata().ok()?;
+    Some(VnodeSnapshot {
+        valid: true,
+        size: meta.len(),
+        nlink: meta.nlink(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn snapshot_vnode(_process: &Process, _guest_fd: u32) -> Option<VnodeSnapshot> {
+    None
+}
+
+pub(crate) fn diff_vnode_snapshot(
+    prev: &mut VnodeSnapshot,
+    cur: VnodeSnapshot,
+    mask: u32,
+) -> u32 {
+    if !prev.valid {
+        *prev = cur;
+        return 0;
+    }
+    let mut fired = 0u32;
+    if cur.nlink == 0 && prev.nlink > 0 {
+        fired |= NOTE_DELETE;
+    }
+    if cur.nlink != prev.nlink {
+        fired |= NOTE_LINK;
+    }
+    if cur.size > prev.size {
+        fired |= NOTE_EXTEND | NOTE_WRITE;
+    } else if cur.size != prev.size
+        || cur.mtime_sec != prev.mtime_sec
+        || cur.mtime_nsec != prev.mtime_nsec
+    {
+        fired |= NOTE_WRITE;
+    }
+    if cur.ctime_sec != prev.ctime_sec || cur.ctime_nsec != prev.ctime_nsec {
+        fired |= NOTE_ATTRIB;
+    }
+    if fired != 0 {
+        *prev = cur;
+    }
+    let effective_mask = if mask == 0 {
+        NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK
+    } else {
+        mask
+    };
+    fired & effective_mask
+}
+
+pub(crate) fn current_memorystatus_note() -> u32 {
+    let snap = super::sysctl::host_memory_pressure_snapshot();
+    match snap.pressure_level {
+        4 => NOTE_MEMORYSTATUS_PRESSURE_CRITICAL,
+        2 => NOTE_MEMORYSTATUS_PRESSURE_WARN,
+        _ => NOTE_MEMORYSTATUS_PRESSURE_NORMAL,
+    }
+}
+
+pub(crate) fn poll_memorystatus_note(
+    requested_fflags: u32,
+    last_level: &mut u32,
+    delivered_initial: &mut bool,
+) -> Option<u32> {
+    let cur = current_memorystatus_note();
+    let mask = if requested_fflags == 0 {
+        NOTE_MEMORYSTATUS_PRESSURE_NORMAL
+            | NOTE_MEMORYSTATUS_PRESSURE_WARN
+            | NOTE_MEMORYSTATUS_PRESSURE_CRITICAL
+    } else {
+        requested_fflags
+    };
+    if !*delivered_initial
+        && cur != NOTE_MEMORYSTATUS_PRESSURE_NORMAL
+        && (cur & mask) != 0
+    {
+        *delivered_initial = true;
+        *last_level = cur;
+        return Some(cur);
+    }
+    if cur != *last_level {
+        *last_level = cur;
+        if (cur & mask) != 0 {
+            return Some(cur);
+        }
+    }
+    None
+}
+
 const NOTE_SECONDS: u32 = 0x1;
 const NOTE_USECONDS: u32 = 0x2;
 const NOTE_NSECONDS: u32 = 0x4;
@@ -171,6 +304,7 @@ struct SocketNote {
     filter: AtomicU32,
     flags: AtomicU32,
     fflags: AtomicU32,
+    lowat: AtomicU64,
     udata: AtomicU64,
 }
 
@@ -181,6 +315,7 @@ impl SocketNote {
         self.filter.store(0, Ordering::Relaxed);
         self.flags.store(0, Ordering::Relaxed);
         self.fflags.store(0, Ordering::Relaxed);
+        self.lowat.store(0, Ordering::Relaxed);
         self.udata.store(0, Ordering::Relaxed);
     }
     fn reset(&self) {
@@ -219,6 +354,7 @@ impl SocketNote {
                 filter: self.filter.load(Ordering::Acquire) as i16,
                 flags: self.flags.load(Ordering::Acquire) as u16,
                 fflags: self.fflags.load(Ordering::Acquire),
+                lowat: self.lowat.load(Ordering::Acquire) as i64,
                 udata: self.udata.load(Ordering::Acquire),
             };
             let after = self.sequence.load(Ordering::Acquire);
@@ -236,6 +372,7 @@ struct SocketSnapshot {
     filter: i16,
     flags: u16,
     fflags: u32,
+    lowat: i64,
     udata: u64,
 }
 
@@ -264,12 +401,37 @@ struct UserTriggerNote {
 }
 
 #[derive(Default)]
+struct VnodeNote {
+    used: bool,
+    enabled: bool,
+    ident: u32,
+    flags: u16,
+    fflags: u32,
+    udata: u64,
+    snapshot: VnodeSnapshot,
+}
+
+#[derive(Default)]
+struct MemstatusNote {
+    used: bool,
+    enabled: bool,
+    ident: u64,
+    flags: u16,
+    fflags: u32,
+    udata: u64,
+    last_level: u32,
+    delivered_initial: bool,
+}
+
+#[derive(Default)]
 struct Queue {
     open: AtomicBool,
     timers: [Timer; TIMERS],
     sockets: [SocketNote; TIMERS],
     procs: std::sync::Mutex<Vec<ProcNote>>,
     users: std::sync::Mutex<Vec<UserTriggerNote>>,
+    vnodes: std::sync::Mutex<Vec<VnodeNote>>,
+    memstatus: std::sync::Mutex<Vec<MemstatusNote>>,
 }
 
 /// Fixed-capacity ordinary kqueue/timer namespace.
@@ -310,6 +472,12 @@ impl State {
                 if let Ok(mut u) = queue.users.lock() {
                     u.clear();
                 }
+                if let Ok(mut v) = queue.vnodes.lock() {
+                    v.clear();
+                }
+                if let Ok(mut m) = queue.memstatus.lock() {
+                    m.clear();
+                }
                 return FD_BASE + index as u32;
             }
         }
@@ -341,6 +509,12 @@ impl State {
         if let Ok(mut u) = queue.users.lock() {
             u.clear();
         }
+        if let Ok(mut v) = queue.vnodes.lock() {
+            v.clear();
+        }
+        if let Ok(mut m) = queue.memstatus.lock() {
+            m.clear();
+        }
         true
     }
 
@@ -348,7 +522,7 @@ impl State {
         self.queue(fd).is_some()
     }
 
-    /// XNU knote_fdclose removes every READ/WRITE knote for the closed guest
+    /// XNU knote_fdclose removes every READ/WRITE/VNODE knote for the closed guest
     /// descriptor, across all ordinary queues, before that fd may be reused.
     pub fn close_fd(&self, guest: u32) {
         for queue in &self.queues {
@@ -362,6 +536,9 @@ impl State {
                     note.clear();
                     note.end_update();
                 }
+            }
+            if let Ok(mut vnodes) = queue.vnodes.lock() {
+                vnodes.retain(|v| !(v.used && v.ident == guest));
             }
         }
     }
@@ -637,14 +814,79 @@ impl State {
                 }
                 return Ok(());
             }
+            if filter == EVFILT_VNODE {
+                let flags = event_flags(event);
+                let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                let fd = u64::from_le_bytes(event[..8].try_into().unwrap()) as u32;
+                let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
+                let mut vnodes = queue.vnodes.lock().unwrap_or_else(|e| e.into_inner());
+                if flags & EV_DELETE != 0 {
+                    vnodes.retain(|v| !(v.used && v.ident == fd));
+                    return Ok(());
+                }
+                if let Some(existing) = vnodes.iter_mut().find(|v| v.used && v.ident == fd) {
+                    if fflags != 0 {
+                        existing.fflags = fflags;
+                    }
+                    existing.flags = flags;
+                    existing.udata = udata;
+                    if flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if flags & (EV_ADD | EV_ENABLE) != 0 {
+                        existing.enabled = true;
+                    }
+                } else if flags & EV_ADD != 0 {
+                    let snap = snapshot_vnode(process, fd).unwrap_or_default();
+                    vnodes.push(VnodeNote {
+                        used: true,
+                        enabled: (flags & EV_DISABLE) == 0,
+                        ident: fd,
+                        flags,
+                        fflags,
+                        udata,
+                        snapshot: snap,
+                    });
+                }
+                return Ok(());
+            }
+            if filter == EVFILT_MEMORYSTATUS {
+                let flags = event_flags(event);
+                let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
+                let udata = u64::from_le_bytes(event[24..32].try_into().unwrap());
+                let mut mem = queue.memstatus.lock().unwrap_or_else(|e| e.into_inner());
+                if flags & EV_DELETE != 0 {
+                    mem.retain(|m| !(m.used && m.ident == ident));
+                    return Ok(());
+                }
+                if let Some(existing) = mem.iter_mut().find(|m| m.used && m.ident == ident) {
+                    if fflags != 0 {
+                        existing.fflags = fflags;
+                    }
+                    existing.flags = flags;
+                    existing.udata = udata;
+                    if flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if flags & (EV_ADD | EV_ENABLE) != 0 {
+                        existing.enabled = true;
+                    }
+                } else if flags & EV_ADD != 0 {
+                    mem.push(MemstatusNote {
+                        used: true,
+                        enabled: (flags & EV_DISABLE) == 0,
+                        ident,
+                        flags,
+                        fflags,
+                        udata,
+                        last_level: current_memorystatus_note(),
+                        delivered_initial: false,
+                    });
+                }
+                return Ok(());
+            }
             if matches!(
                 filter,
-                EVFILT_VNODE
-                    | EVFILT_SIGNAL
-                    | EVFILT_MACHPORT
-                    | EVFILT_FS
-                    | EVFILT_EXCEPT
-                    | EVFILT_MEMORYSTATUS
+                EVFILT_SIGNAL | EVFILT_MACHPORT | EVFILT_FS | EVFILT_EXCEPT
             ) {
                 return Ok(());
             }
@@ -772,10 +1014,18 @@ impl State {
             return Err(ENOTSUP);
         }
         let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
-        if fflags != 0 {
-            // TODO: NOTE_LOWAT and other socket-specific fflags.
+        if fflags & !NOTE_LOWAT != 0 {
             return Err(ENOTSUP);
         }
+        let data = i64::from_le_bytes(event[16..24].try_into().unwrap());
+        if fflags & NOTE_LOWAT != 0 && data < 0 {
+            return Err(EINVAL);
+        }
+        let lowat = if fflags & NOTE_LOWAT != 0 {
+            data.max(1) as u64
+        } else {
+            0
+        };
         let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
         let guest = u32::try_from(ident).map_err(|_| EBADF)?;
         let events = if filter == EVFILT_READ {
@@ -823,6 +1073,7 @@ impl State {
             note.ident.store(ident, Ordering::Relaxed);
             note.filter.store(filter as u32, Ordering::Relaxed);
             note.fflags.store(fflags, Ordering::Relaxed);
+            note.lowat.store(lowat, Ordering::Relaxed);
             note.udata.store(
                 u64::from_le_bytes(event[24..32].try_into().unwrap()),
                 Ordering::Relaxed,
@@ -905,8 +1156,12 @@ impl State {
             };
             let (revents, data) =
                 super::network::socket_readiness(process, snapshot.ident as u32, interests)?;
-            let ready =
-                revents & (interests | super::network::POLLERR | super::network::POLLHUP) != 0;
+            let err_or_hup = revents & (super::network::POLLERR | super::network::POLLHUP) != 0;
+            let ready = if snapshot.filter == EVFILT_READ && snapshot.fflags & NOTE_LOWAT != 0 {
+                err_or_hup || ((revents & interests) != 0 && data >= snapshot.lowat)
+            } else {
+                err_or_hup || (revents & interests) != 0
+            };
             if !ready {
                 if snapshot.state & PENDING != 0 {
                     note.begin_update();
@@ -990,6 +1245,68 @@ impl State {
                         u.enabled = false;
                     } else if u.flags & EV_CLEAR != 0 {
                         u.triggered = false;
+                    }
+                }
+            }
+            if let Ok(mut vnodes) = queue.vnodes.try_lock() {
+                for v in vnodes.iter_mut() {
+                    if count == capacity {
+                        break;
+                    }
+                    if !v.used || !v.enabled {
+                        continue;
+                    }
+                    let Some(cur) = snapshot_vnode(process, v.ident) else {
+                        continue;
+                    };
+                    let fired = diff_vnode_snapshot(&mut v.snapshot, cur, v.fflags);
+                    if fired == 0 {
+                        continue;
+                    }
+                    let mut event = [0u8; KEVENT_SIZE as usize];
+                    event[..8].copy_from_slice(&(v.ident as u64).to_le_bytes());
+                    event[8..10].copy_from_slice(&EVFILT_VNODE.to_le_bytes());
+                    let out_flags = v.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+                    event[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                    event[12..16].copy_from_slice(&fired.to_le_bytes());
+                    event[24..32].copy_from_slice(&v.udata.to_le_bytes());
+                    copy_out_event_sized(process, write, output_address, &event, is_64)?;
+                    output_address += stride;
+                    count += 1;
+                    if v.flags & EV_ONESHOT != 0 {
+                        v.used = false;
+                        v.enabled = false;
+                    }
+                }
+            }
+            if let Ok(mut mem) = queue.memstatus.try_lock() {
+                for m in mem.iter_mut() {
+                    if count == capacity {
+                        break;
+                    }
+                    if !m.used || !m.enabled {
+                        continue;
+                    }
+                    let Some(fired) = poll_memorystatus_note(
+                        m.fflags,
+                        &mut m.last_level,
+                        &mut m.delivered_initial,
+                    ) else {
+                        continue;
+                    };
+                    let mut event = [0u8; KEVENT_SIZE as usize];
+                    event[..8].copy_from_slice(&m.ident.to_le_bytes());
+                    event[8..10].copy_from_slice(&EVFILT_MEMORYSTATUS.to_le_bytes());
+                    let out_flags = m.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+                    event[10..12].copy_from_slice(&out_flags.to_le_bytes());
+                    event[12..16].copy_from_slice(&fired.to_le_bytes());
+                    event[24..32].copy_from_slice(&m.udata.to_le_bytes());
+                    copy_out_event_sized(process, write, output_address, &event, is_64)?;
+                    output_address += stride;
+                    count += 1;
+                    if m.flags & EV_ONESHOT != 0 {
+                        m.used = false;
+                        m.enabled = false;
                     }
                 }
             }

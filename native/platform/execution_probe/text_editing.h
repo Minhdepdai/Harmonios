@@ -29,8 +29,29 @@ void ClearTextEditingVisuals(GuestSessionState &session, const GuestSceneCalls &
 // Dismisses only the floating edit menu while keeping focus and caret intact.
 void HideTextEditMenu(GuestSessionState &session, const GuestSceneCalls &calls);
 
+// Installs an empty 0x0 dummy inputView in standalone mode so UIKit does not
+// attempt to summon UIRemoteKeyboardWindow / UIKeyboardSceneDelegate.
+void EnsureDummyInputView(GuestSessionState &session, const GuestSceneCalls &calls, void *targetView);
+
 // Synchronizes the caret and selection highlight views with the active target.
 void SyncTextEditingVisuals(GuestSessionState &session, const GuestSceneCalls &calls, void *window);
+
+// Posts UIKeyboardWillShowNotification / UIKeyboardWillHideNotification with the
+// host IME frame height (standalone mode only).
+void PostHostKeyboardNotification(GuestSessionState &session, const GuestSceneCalls &calls,
+    void *window, bool showing);
+
+// Invokes UISearchBarDelegate searchBarSearchButtonClicked: or
+// searchBarCancelButtonClicked: when the target belongs to a UISearchBar.
+void NotifySearchBarButtonIfApplicable(const GuestSceneCalls &calls, void *target, bool isCancel);
+
+// Notifies UITextFieldDelegate, UITextViewDelegate, and UISearchBarDelegate that
+// editing ended on target (without releasing target or clearing overlays).
+void NotifyTextTargetDidEndEditing(GuestSessionState &session, const GuestSceneCalls &calls, void *target);
+
+// Detects taps on a UISearchBar cancel button before blurring the search text field.
+bool HandleSearchBarCancelTouchIfApplicable(GuestSessionState &session, const GuestSceneCalls &calls,
+    void *tappedView);
 
 } // namespace hm::probe
 #endif

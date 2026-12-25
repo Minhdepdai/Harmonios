@@ -3,6 +3,7 @@
 //! (42d026df5b07825070f60134b980a1ec2552dfee).
 
 use super::{Process, TrapFrame, CARRY, DARWIN_ENOSYS};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -91,7 +92,7 @@ fn rw_diff(mut upto: u32, mut lowest: u32) -> u32 {
 struct RwQueue {
     // [0] = readers, [1] = writers, [2] = long readers, [3] = yield writers, [4] = upgrade
     // Each list is sorted ascending by sequence number.
-    waiters: [Vec<(u32, Arc<Slot>)>; RwKind::COUNT],
+    waiters: [VecDeque<(u32, Arc<Slot>)>; RwKind::COUNT],
     init_cleared: bool,
     overlap_guard: bool,
     next_seq: u32,
@@ -106,7 +107,7 @@ struct RwQueue {
 impl Default for RwQueue {
     fn default() -> Self {
         Self {
-            waiters: std::array::from_fn(|_| Vec::new()),
+            waiters: std::array::from_fn(|_| VecDeque::new()),
             init_cleared: false,
             overlap_guard: false,
             next_seq: RWS_S,
@@ -118,6 +119,48 @@ impl Default for RwQueue {
             used_at: Instant::now(),
         }
     }
+}
+
+enum WokenBatch {
+    None,
+    One(Arc<Slot>, u32),
+    Many(Vec<(Arc<Slot>, u32)>),
+}
+
+impl WokenBatch {
+    #[inline]
+    fn push(&mut self, slot: Arc<Slot>, bits: u32) {
+        match std::mem::replace(self, Self::None) {
+            Self::None => *self = Self::One(slot, bits),
+            Self::One(s0, b0) => *self = Self::Many(vec![(s0, b0), (slot, bits)]),
+            Self::Many(mut v) => {
+                v.push((slot, bits));
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    #[inline]
+    fn wake_all(self) {
+        match self {
+            Self::None => {}
+            Self::One(slot, bits) => wake_slot(&slot, bits),
+            Self::Many(list) => {
+                for (slot, bits) in list {
+                    wake_slot(&slot, bits);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn wake_slot(slot: &Slot, value: u32) {
+    {
+        let mut guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(value);
+    }
+    slot.wake.notify_one();
 }
 
 impl RwQueue {
@@ -156,6 +199,12 @@ impl RwQueue {
 
     fn enqueue(&mut self, kind: usize, seq: u32, slot: Arc<Slot>) {
         let list = &mut self.waiters[kind];
+        // Fast path: arriving sequence numbers are almost always monotonically
+        // increasing, so check the tail first in O(1).
+        if list.back().is_none_or(|(last, _)| !rw_higher(*last, seq)) {
+            list.push_back((seq, slot));
+            return;
+        }
         let pos = list
             .iter()
             .position(|(s, _)| rw_higher(*s, seq))
@@ -163,10 +212,10 @@ impl RwQueue {
         list.insert(pos, (seq, slot));
     }
 
-    fn wake_first(&mut self, kind: usize, bits: u32) {
-        let (_, slot) = self.waiters[kind].remove(0);
-        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(bits);
-        slot.wake.notify_one();
+    fn pop_first_to_wake(&mut self, kind: usize, bits: u32, woken: &mut WokenBatch) {
+        if let Some((_, slot)) = self.waiters[kind].pop_front() {
+            woken.push(slot, bits);
+        }
     }
 
     fn count_to(&self, kind: usize, upto: u32) -> u32 {
@@ -187,7 +236,13 @@ impl RwQueue {
         n
     }
 
-    fn grant(&mut self, rw_wc: u32, self_kind: Option<usize>, self_seq: u32) -> (u32, bool) {
+    fn grant(
+        &mut self,
+        rw_wc: u32,
+        self_kind: Option<usize>,
+        self_seq: u32,
+        woken: &mut WokenBatch,
+    ) -> (u32, bool) {
         self.last_seq = rw_wc;
         self.last_unlock_seq = rw_wc & RW_COUNT;
         self.overlap_guard = false;
@@ -230,7 +285,7 @@ impl RwQueue {
             let self_granted = if self_kind == Some(up) && self.waiters[up].is_empty() {
                 true
             } else {
-                self.wake_first(up, bits);
+                self.pop_first_to_wake(up, bits, woken);
                 false
             };
             self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
@@ -282,7 +337,7 @@ impl RwQueue {
             while !self.waiters[r].is_empty()
                 && barrier.is_none_or(|limit| rw_lower(self.waiters[r][0].0, limit))
             {
-                self.wake_first(r, bits);
+                self.pop_first_to_wake(r, bits, woken);
             }
         } else if present[lr] && !(present[w] && rw_lower(low[w], low[lr])) {
             // 3. Long readers: grant batch before the next writer with RWL_L set.
@@ -308,7 +363,7 @@ impl RwQueue {
             while !self.waiters[lr].is_empty()
                 && (!present[w] || rw_lower(self.waiters[lr][0].0, low[w]))
             {
-                self.wake_first(lr, bits);
+                self.pop_first_to_wake(lr, bits, woken);
             }
         } else if present[w] {
             // 4. Normal writer: grant one exclusive writer.
@@ -325,7 +380,7 @@ impl RwQueue {
                 if self.waiters[w].len() > 1 || self_kind == Some(w) {
                     bits |= RWL_W;
                 }
-                self.wake_first(w, bits);
+                self.pop_first_to_wake(w, bits, woken);
             }
             self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
         } else if present[yw] {
@@ -340,7 +395,7 @@ impl RwQueue {
                 if self.waiters[yw].len() > 1 || self_kind == Some(yw) {
                     bits |= RWL_W | RWL_Y;
                 }
-                self.wake_first(yw, bits);
+                self.pop_first_to_wake(yw, bits, woken);
             }
             self.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
         }
@@ -352,6 +407,29 @@ impl RwQueue {
 struct Slot {
     result: Mutex<Option<u32>>,
     wake: Condvar,
+}
+
+thread_local! {
+    static TLS_PSYNCH_SLOT: RefCell<Option<Arc<Slot>>> = const { RefCell::new(None) };
+}
+
+/// Reuse the calling thread's cached `Arc<Slot>` when unreferenced elsewhere,
+/// eliminating per-wait heap allocations while remaining safe if a caller holds
+/// multiple slots concurrently.
+#[inline]
+fn acquire_slot() -> Arc<Slot> {
+    TLS_PSYNCH_SLOT.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if let Some(slot) = cached.as_mut() {
+            if let Some(inner) = Arc::get_mut(slot) {
+                *inner.result.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+                return Arc::clone(slot);
+            }
+        }
+        let fresh = Arc::new(Slot::default());
+        *cached = Some(Arc::clone(&fresh));
+        fresh
+    })
 }
 
 #[derive(Default)]
@@ -374,16 +452,33 @@ struct Tables {
     rwlocks: HashMap<u64, RwQueue>,
 }
 
-#[derive(Default)]
-pub(super) struct State(Mutex<Tables>);
+const PSYNCH_SHARDS: usize = 16;
+
+pub(super) struct State([Mutex<Tables>; PSYNCH_SHARDS]);
+
+impl Default for State {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(Tables::default())))
+    }
+}
+
+#[inline]
+fn shard_index(address: u64) -> usize {
+    ((address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize) & (PSYNCH_SHARDS - 1)
+}
 
 fn seq_ge(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) >= 0
 }
 
 impl State {
+    #[inline]
+    fn shard(&self, address: u64) -> &Mutex<Tables> {
+        &self.0[shard_index(address)]
+    }
+
     fn register(&self, address: u64, generation: u32) -> Result<u32, Arc<Slot>> {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.mutexes.entry(address).or_default();
         if queue.preposts > 0 {
             queue.preposts -= 1;
@@ -393,28 +488,30 @@ impl State {
             }
             return Ok(high | KBIT_EBIT);
         }
-        let slot = Arc::new(Slot::default());
+        let slot = acquire_slot();
         queue.waiters.push_back((generation, Arc::clone(&slot)));
         Err(slot)
     }
 
     fn post(&self, address: u64) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = tables.mutexes.entry(address).or_default();
-        let Some((generation, slot)) = queue.waiters.pop_front() else {
-            queue.preposts = queue.preposts.saturating_add(1);
-            return;
+        let woken = {
+            let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
+            let queue = tables.mutexes.entry(address).or_default();
+            let Some((generation, slot)) = queue.waiters.pop_front() else {
+                queue.preposts = queue.preposts.saturating_add(1);
+                return;
+            };
+            let high = queue.waiters.back().map_or(generation, |(seq, _)| *seq);
+            if queue.waiters.is_empty() && queue.preposts == 0 {
+                tables.mutexes.remove(&address);
+            }
+            (slot, high | KBIT_EBIT)
         };
-        let high = queue.waiters.back().map_or(generation, |(seq, _)| *seq);
-        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(high | KBIT_EBIT);
-        slot.wake.notify_one();
-        if queue.waiters.is_empty() && queue.preposts == 0 {
-            tables.mutexes.remove(&address);
-        }
+        wake_slot(&woken.0, woken.1);
     }
 
     fn cancel(&self, address: u64, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.mutexes.get_mut(&address) {
             queue.waiters.retain(|(_, other)| !Arc::ptr_eq(slot, other));
             if queue.waiters.is_empty() && queue.preposts == 0 {
@@ -424,7 +521,7 @@ impl State {
     }
 
     fn cv_register(&self, cv: u64, lgen: u32) -> Result<u32, Arc<Slot>> {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(cv).lock().unwrap_or_else(|e| e.into_inner());
         let queue = tables.conds.entry(cv).or_default();
         if queue.broad_sgen.is_some_and(|sgen| seq_ge(sgen, lgen)) {
             return Ok(PTHRW_INC);
@@ -437,7 +534,7 @@ impl State {
             }
             return Ok(PTHRW_INC);
         }
-        let slot = Arc::new(Slot::default());
+        let slot = acquire_slot();
         queue.waiters.push_back((lgen, Arc::clone(&slot)));
         Err(slot)
     }
@@ -450,46 +547,58 @@ impl State {
         rw_wc: u32,
     ) -> Result<u32, Arc<Slot>> {
         let seq = lgen & RW_COUNT;
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let q = tables.rwlocks.entry(address).or_default();
-        q.touch();
-        q.check_init(lgen);
+        let mut woken = WokenBatch::None;
+        let result = {
+            let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
+            let q = tables.rwlocks.entry(address).or_default();
+            q.touch();
+            q.check_init(lgen);
 
-        if kind == 0
-            && q.overlap_guard
-            && (rw_wc & RWS_SAVE) == 0
-            && (lgen & RWL_W) == 0
-            && (rw_lower(rw_wc, q.next_seq)
-                || rw_same(rw_wc, q.next_seq)
-                || rw_higher(q.last_seq, rw_wc)
-                || rw_same(q.last_seq, rw_wc))
-        {
-            q.next_seq = q.next_seq.wrapping_add(RW_INC);
-            let bits = RW_INC | (q.next_seq & 0xff) | RWL_M;
-            return Ok(bits);
-        }
+            if kind == 0
+                && q.overlap_guard
+                && (rw_wc & RWS_SAVE) == 0
+                && (lgen & RWL_W) == 0
+                && (rw_lower(rw_wc, q.next_seq)
+                    || rw_same(rw_wc, q.next_seq)
+                    || rw_higher(q.last_seq, rw_wc)
+                    || rw_same(q.last_seq, rw_wc))
+            {
+                q.next_seq = q.next_seq.wrapping_add(RW_INC);
+                let bits = RW_INC | (q.next_seq & 0xff) | RWL_M;
+                return Ok(bits);
+            }
 
-        if q.prepost_count > 0 && (rw_lower(seq, q.prepost_lseq) || rw_same(seq, q.prepost_lseq)) {
-            q.prepost_count -= 1;
-            if q.prepost_count == 0 {
-                let sseq = q.prepost_sseq;
-                q.prepost_lseq = 0;
-                q.prepost_sseq = RWS_S;
-                q.init_cleared = false;
-                let (bits, mine) = q.grant(sseq, Some(kind), seq);
-                if mine {
-                    return Ok(bits);
+            let mut immediate = None;
+            if q.prepost_count > 0
+                && (rw_lower(seq, q.prepost_lseq) || rw_same(seq, q.prepost_lseq))
+            {
+                q.prepost_count -= 1;
+                if q.prepost_count == 0 {
+                    let sseq = q.prepost_sseq;
+                    q.prepost_lseq = 0;
+                    q.prepost_sseq = RWS_S;
+                    q.init_cleared = false;
+                    let (bits, mine) = q.grant(sseq, Some(kind), seq, &mut woken);
+                    if mine {
+                        immediate = Some(bits);
+                    }
                 }
             }
-        }
 
-        let slot = Arc::new(Slot::default());
-        q.enqueue(kind, seq, Arc::clone(&slot));
-        Err(slot)
+            if let Some(bits) = immediate {
+                Ok(bits)
+            } else {
+                let slot = acquire_slot();
+                q.enqueue(kind, seq, Arc::clone(&slot));
+                Err(slot)
+            }
+        };
+        woken.wake_all();
+        result
     }
 
     fn rw_cancel(&self, address: u64, kind: usize, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(q) = tables.rwlocks.get_mut(&address) {
             q.waiters[kind].retain(|(_, other)| !Arc::ptr_eq(slot, other));
         }
@@ -497,99 +606,117 @@ impl State {
 
     fn rw_unlock(&self, address: u64, lgen: u32, ugen: u32, rw_wc: u32) -> u32 {
         let seq = lgen & RW_COUNT;
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let q = tables.rwlocks.entry(address).or_default();
-        q.touch();
-        let init = q.check_init(lgen);
-        let mut bits = 0u32;
-        if q.last_unlock_seq == RWL_I || !rw_lower(ugen, q.last_unlock_seq) {
-            let has_upgrade = !q.waiters[RwKind::Upgrade as usize].is_empty();
-            let want = rw_diff(lgen, ugen);
-            if want == 0 && !has_upgrade {
-                // No lockers between ugen and lgen: nothing to prepost or wake.
-                // Returning `lgen` here would leave K/E bits set and spin libpthread!
-                return 0;
+        let mut woken = WokenBatch::None;
+        let bits = {
+            let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
+            if tables.rwlocks.len() > 64 {
+                let now = Instant::now();
+                tables.rwlocks.retain(|&k, v| {
+                    k == address
+                        || v.in_use()
+                        || now.duration_since(v.used_at) < Duration::from_secs(30)
+                });
             }
-            let mut have = 0u32;
-            for k in 0..RwKind::COUNT {
-                if k == RwKind::Upgrade as usize {
-                    have += q.waiters[k].len() as u32;
+            let q = tables.rwlocks.entry(address).or_default();
+            q.touch();
+            let init = q.check_init(lgen);
+            let mut bits = 0u32;
+            if q.last_unlock_seq == RWL_I || !rw_lower(ugen, q.last_unlock_seq) {
+                let has_upgrade = !q.waiters[RwKind::Upgrade as usize].is_empty();
+                let want = rw_diff(lgen, ugen);
+                if want == 0 && !has_upgrade {
+                    // No lockers between ugen and lgen: nothing to prepost or wake.
+                    // Returning `lgen` here would leave K/E bits set and spin libpthread!
+                    return 0;
+                }
+                let mut have = 0u32;
+                for k in 0..RwKind::COUNT {
+                    if k == RwKind::Upgrade as usize {
+                        have += q.waiters[k].len() as u32;
+                    } else {
+                        have += q.count_to(k, seq);
+                    }
+                    if have >= want && want > 0 {
+                        break;
+                    }
+                }
+                if !has_upgrade && (have == 0 || have < want) {
+                    if (q.prepost_sseq & RWS_S) != 0
+                        || rw_higher(rw_wc, q.prepost_sseq)
+                        || rw_same(rw_wc, q.prepost_sseq)
+                    {
+                        q.prepost_count = want - have;
+                        q.prepost_lseq = seq;
+                        q.prepost_sseq = rw_wc;
+                        bits = lgen;
+                    }
                 } else {
-                    have += q.count_to(k, seq);
-                }
-                if have >= want && want > 0 {
-                    break;
+                    if init {
+                        q.init_cleared = false;
+                    }
+                    q.prepost_count = 0;
+                    q.prepost_lseq = 0;
+                    q.prepost_sseq = RWS_S;
+                    bits = q.grant(rw_wc, None, 0, &mut woken).0;
                 }
             }
-            if !has_upgrade && (have == 0 || have < want) {
-                if (q.prepost_sseq & RWS_S) != 0
-                    || rw_higher(rw_wc, q.prepost_sseq)
-                    || rw_same(rw_wc, q.prepost_sseq)
-                {
-                    q.prepost_count = want - have;
-                    q.prepost_lseq = seq;
-                    q.prepost_sseq = rw_wc;
-                    bits = lgen;
-                }
-            } else {
-                if init {
-                    q.init_cleared = false;
-                }
-                q.prepost_count = 0;
-                q.prepost_lseq = 0;
-                q.prepost_sseq = RWS_S;
-                bits = q.grant(rw_wc, None, 0).0;
-            }
-        }
+            bits
+        };
+        woken.wake_all();
         bits
     }
 
     fn rw_downgrade(&self, address: u64, lgen: u32, _ugen: u32, rw_wc: u32) -> u32 {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let q = tables.rwlocks.entry(address).or_default();
-        q.touch();
-        q.check_init(lgen);
-        q.overlap_guard = false;
-        q.last_seq = rw_wc;
-        q.last_unlock_seq = rw_wc & RW_COUNT;
+        let mut woken = WokenBatch::None;
+        let bits = {
+            let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
+            let q = tables.rwlocks.entry(address).or_default();
+            q.touch();
+            q.check_init(lgen);
+            q.overlap_guard = false;
+            q.last_seq = rw_wc;
+            q.last_unlock_seq = rw_wc & RW_COUNT;
 
-        let r = RwKind::Read as usize;
-        let w = RwKind::Write as usize;
-        let yw = RwKind::YieldWrite as usize;
-        let has_writer = !q.waiters[w].is_empty();
-        let has_yield_writer = !q.waiters[yw].is_empty();
-        let mut bits = 0u32;
+            let r = RwKind::Read as usize;
+            let w = RwKind::Write as usize;
+            let yw = RwKind::YieldWrite as usize;
+            let has_writer = !q.waiters[w].is_empty();
+            let has_yield_writer = !q.waiters[yw].is_empty();
+            let mut bits = 0u32;
 
-        if !q.waiters[r].is_empty()
-            && (!has_writer || rw_lower(q.waiters[r][0].0, q.waiters[w][0].0))
-        {
-            let n = if has_writer {
-                bits |= RWL_K | RWL_W;
-                q.count_to(r, q.waiters[w][0].0)
-            } else {
-                bits |= RWL_K;
-                if has_yield_writer {
-                    bits |= RWL_Y;
-                }
-                q.waiters[r].len() as u32
-            };
-            bits = bits.wrapping_add(n << 8);
-            q.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
-            while !q.waiters[r].is_empty()
+            if !q.waiters[r].is_empty()
                 && (!has_writer || rw_lower(q.waiters[r][0].0, q.waiters[w][0].0))
             {
-                q.wake_first(r, bits);
+                let n = if has_writer {
+                    bits |= RWL_K | RWL_W;
+                    q.count_to(r, q.waiters[w][0].0)
+                } else {
+                    bits |= RWL_K;
+                    if has_yield_writer {
+                        bits |= RWL_Y;
+                    }
+                    q.waiters[r].len() as u32
+                };
+                bits = bits.wrapping_add(n << 8);
+                q.next_seq = (rw_wc & RW_COUNT).wrapping_add(bits);
+                while !q.waiters[r].is_empty()
+                    && (!has_writer || rw_lower(q.waiters[r][0].0, q.waiters[w][0].0))
+                {
+                    q.pop_first_to_wake(r, bits, &mut woken);
+                }
+                bits
+            } else {
+                if has_writer {
+                    bits |= RWL_K | RWL_W;
+                }
+                if has_yield_writer {
+                    bits |= RWL_K | RWL_Y;
+                }
+                bits
             }
-            bits
-        } else {
-            if has_writer {
-                bits |= RWL_K | RWL_W;
-            }
-            if has_yield_writer {
-                bits |= RWL_K | RWL_Y;
-            }
-            bits
-        }
+        };
+        woken.wake_all();
+        bits
     }
 
     fn rw_upgrade_register(
@@ -600,7 +727,7 @@ impl State {
         rw_wc: u32,
     ) -> Result<Result<u32, Arc<Slot>>, u32> {
         let seq = lgen & RW_COUNT;
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
         let q = tables.rwlocks.entry(address).or_default();
         q.touch();
         q.check_init(lgen);
@@ -638,47 +765,54 @@ impl State {
             return Ok(Ok(bits));
         }
 
-        let slot = Arc::new(Slot::default());
+        let slot = acquire_slot();
         q.enqueue(up, seq, Arc::clone(&slot));
         let _ = RWL_U; // Upgrade waiter registered; woken with top priority on unlock.
         Ok(Err(slot))
     }
 
     fn cv_signal(&self, cv: u64) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = tables.conds.entry(cv).or_default();
-        let Some((_, slot)) = queue.waiters.pop_front() else {
-            queue.signal_preposts = queue.signal_preposts.saturating_add(1);
-            return;
+        let woken = {
+            let mut tables = self.shard(cv).lock().unwrap_or_else(|e| e.into_inner());
+            let queue = tables.conds.entry(cv).or_default();
+            let Some((_, slot)) = queue.waiters.pop_front() else {
+                queue.signal_preposts = queue.signal_preposts.saturating_add(1);
+                return;
+            };
+            if queue.waiters.is_empty() && queue.signal_preposts == 0 && queue.broad_sgen.is_none()
+            {
+                tables.conds.remove(&cv);
+            }
+            slot
         };
-        *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(PTHRW_INC);
-        slot.wake.notify_one();
-        if queue.waiters.is_empty() && queue.signal_preposts == 0 && queue.broad_sgen.is_none() {
-            tables.conds.remove(&cv);
-        }
+        wake_slot(&woken, PTHRW_INC);
     }
 
     fn cv_broadcast(&self, cv: u64, sgen: u32) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = tables.conds.entry(cv).or_default();
-        if queue.broad_sgen.is_none_or(|prev| seq_ge(sgen, prev)) {
-            queue.broad_sgen = Some(sgen);
-        }
-        queue.signal_preposts = 0;
-        let mut remaining = VecDeque::new();
-        while let Some((lgen, slot)) = queue.waiters.pop_front() {
-            if seq_ge(sgen, lgen) {
-                *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(PTHRW_INC);
-                slot.wake.notify_one();
-            } else {
-                remaining.push_back((lgen, slot));
+        let mut woken = WokenBatch::None;
+        {
+            let mut tables = self.shard(cv).lock().unwrap_or_else(|e| e.into_inner());
+            let queue = tables.conds.entry(cv).or_default();
+            if queue.broad_sgen.is_none_or(|prev| seq_ge(sgen, prev)) {
+                queue.broad_sgen = Some(sgen);
+            }
+            queue.signal_preposts = 0;
+            let n = queue.waiters.len();
+            for _ in 0..n {
+                if let Some((lgen, slot)) = queue.waiters.pop_front() {
+                    if seq_ge(sgen, lgen) {
+                        woken.push(slot, PTHRW_INC);
+                    } else {
+                        queue.waiters.push_back((lgen, slot));
+                    }
+                }
             }
         }
-        queue.waiters = remaining;
+        woken.wake_all();
     }
 
     fn cv_clear_prepost(&self, cv: u64) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(cv).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.conds.get_mut(&cv) {
             queue.signal_preposts = 0;
             queue.broad_sgen = None;
@@ -689,7 +823,7 @@ impl State {
     }
 
     fn cv_cancel(&self, cv: u64, slot: &Arc<Slot>) {
-        let mut tables = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tables = self.shard(cv).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = tables.conds.get_mut(&cv) {
             queue.waiters.retain(|(_, other)| !Arc::ptr_eq(slot, other));
             if queue.waiters.is_empty() && queue.signal_preposts == 0 && queue.broad_sgen.is_none()
@@ -762,9 +896,9 @@ fn cv_wait(
                     break;
                 }
                 end.saturating_duration_since(now)
-                    .min(Duration::from_millis(100))
+                    .min(Duration::from_millis(250))
             }
-            None => Duration::from_millis(100),
+            None => Duration::from_millis(250),
         };
         result = slot
             .wake
@@ -796,7 +930,7 @@ fn rw_wait_slot(process: &Process, address: u64, kind: usize, slot: Arc<Slot>) -
     while result.is_none() && !process.stopping.load(Ordering::Acquire) {
         let (guard, _) = slot
             .wake
-            .wait_timeout(result, Duration::from_millis(20))
+            .wait_timeout(result, Duration::from_millis(250))
             .unwrap_or_else(|e| e.into_inner());
         result = guard;
     }

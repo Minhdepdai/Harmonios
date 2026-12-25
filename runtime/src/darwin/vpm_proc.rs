@@ -2029,6 +2029,92 @@ pub fn dispatch_terminate_with_payload(
 // Full XNU `posix_spawn(244)`, `execve(59)`, `wait4(7)`, and `kill(37)`
 // ============================================================================
 
+fn app_bundle_root(process: &Process) -> Option<String> {
+    if process.executable.is_null() || process.executable_len == 0 {
+        return None;
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(process.executable.cast::<u8>(), process.executable_len)
+    };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let exe = std::str::from_utf8(&bytes[..end]).ok()?;
+    let idx = exe.rfind(".app/")?;
+    Some(exe[..idx + 4].to_string())
+}
+
+fn resolve_bundled_subproc_executable(process: &Process, raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else if trimmed.starts_with("XPCServices/") || trimmed.starts_with("PlugIns/") {
+        let root = app_bundle_root(process)?;
+        format!("{root}/{trimmed}")
+    } else {
+        return None;
+    };
+    let is_bundled_subproc = (full.contains("/XPCServices/") && full.contains(".xpc"))
+        || (full.contains("/PlugIns/") && full.contains(".appex"));
+    if !is_bundled_subproc {
+        return None;
+    }
+    if full.ends_with(".xpc") || full.ends_with(".appex") {
+        let leaf = full.rsplit('/').next()?;
+        let stem = leaf
+            .strip_suffix(".xpc")
+            .or_else(|| leaf.strip_suffix(".appex"))?;
+        if stem.is_empty() {
+            return None;
+        }
+        return Some(format!("{full}/{stem}"));
+    }
+    Some(full)
+}
+
+fn try_spawn_standalone_bundled_subproc(
+    process: &Process,
+    frame: &mut TrapFrame,
+) -> Option<bool> {
+    let pid_ptr = frame.arguments[0];
+    let path_ptr = frame.arguments[1];
+    if path_ptr == 0 {
+        return None;
+    }
+    let raw_path = copy_in_cstring(process, path_ptr, 1024).ok()?;
+    let resolved = resolve_bundled_subproc_executable(process, &raw_path)?;
+    let parent_boot = process.bootstrap_port.load(Ordering::Acquire);
+    let bootstrap_gid = if parent_boot != 0 {
+        process.mach_hub.export_port_for_spawn(process, parent_boot)
+    } else {
+        None
+    };
+    let vpid = process.mach_hub.spawn_executable(&resolved)?;
+    let cred = VpmCred::standalone_sandbox();
+    register_process(vpid, process.pid, cred.euid, cred.egid, &resolved);
+    if let Some(gid) = bootstrap_gid {
+        set_pending_bootstrap_gid(vpid, Some(gid));
+    }
+    if pid_ptr != 0 {
+        let Some(copy_out) = process.copy_out else {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        };
+        let raw = (vpid as i32).to_le_bytes();
+        if unsafe { copy_out(process.host_context, pid_ptr, raw.as_ptr(), raw.len()) } != 0 {
+            return Some(process.complete_bsd_errno(frame, Errno::Efault));
+        }
+    }
+    super::xpc::console_line(
+        process,
+        format_args!(
+            "VPM standalone posix_spawn subproc: parent={} path={} -> vpid={}",
+            process.pid, resolved, vpid
+        ),
+    );
+    Some(process.complete_bsd_ok(frame, 0))
+}
+
 pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     let pid_ptr = frame.arguments[0];
     let path_ptr = frame.arguments[1];
@@ -2044,9 +2130,13 @@ pub fn dispatch_posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
         t.full_spawner.clone()
     };
 
-    // If no full VPM simulator spawner is registered, delegate to the existing
-    // standalone daemon / PTY shell spawner so per-app mode works identically.
+    // If no full VPM simulator spawner is registered, first try resolving and
+    // spawning an app's bundled `XPCServices/*.xpc` or `PlugIns/*.appex` as an
+    // isolated virtual child process via `MachHub` before falling back to PTY.
     let Some(spawner) = full_spawner else {
+        if let Some(done) = try_spawn_standalone_bundled_subproc(process, frame) {
+            return done;
+        }
         return super::pty::posix_spawn(process, frame);
     };
 

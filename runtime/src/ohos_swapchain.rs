@@ -35,7 +35,7 @@ const PLATFORM_SURFACE_EXT: &str = "VK_KHR_android_surface";
 const PLATFORM_SURFACE_EXT: &str = "VK_OHOS_surface";
 
 const MAX_IN_FLIGHT: usize = 2;
-const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
+const ACQUIRE_TIMEOUT_NS: u64 = 16_000_000; // 16ms (~2 frames at 120Hz) per attempt
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
 
 #[repr(C)]
@@ -103,7 +103,69 @@ fn choose_surface_format(formats: &[vk::SurfaceFormatKHR]) -> Option<ChosenForma
             });
         }
     }
+    for &f in formats {
+        if f.format == vk::Format::B8G8R8A8_SRGB
+            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: false,
+            });
+        }
+    }
+    for &f in formats {
+        if f.format == vk::Format::R8G8B8A8_SRGB
+            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: true,
+            });
+        }
+    }
     None
+}
+
+fn pixel_format_to_vk(pf: PixelFormat) -> vk::Format {
+    match pf {
+        PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM,
+        PixelFormat::BGRA8UnormSRGB => vk::Format::B8G8R8A8_SRGB,
+        PixelFormat::RGBA8Unorm => vk::Format::R8G8B8A8_UNORM,
+        PixelFormat::RGBA8UnormSRGB => vk::Format::R8G8B8A8_SRGB,
+        PixelFormat::RGBA16Float => vk::Format::R16G16B16A16_SFLOAT,
+        PixelFormat::BGR10A2Unorm => vk::Format::A2R10G10B10_UNORM_PACK32,
+        PixelFormat::RGB10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+        _ => vk::Format::UNDEFINED,
+    }
+}
+
+/// Returns `true` when `vkCmdCopyImage` preserves both channel order and display
+/// gamma between `src` and the swapchain image (`dst`, `dst_color_space`).
+fn can_copy_without_conversion(
+    src: vk::Format,
+    dst: vk::Format,
+    dst_color_space: vk::ColorSpaceKHR,
+) -> bool {
+    if src == vk::Format::UNDEFINED {
+        return false;
+    }
+    if src == dst {
+        return true;
+    }
+    // On an SRGB_NONLINEAR swapchain, UNORM and SRGB twins with the same channel
+    // layout both hold sRGB-encoded bytes; raw copy avoids unwanted gamma
+    // decoding/double-encoding that vkCmdBlitImage would apply.
+    if dst_color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR {
+        matches!(
+            (src, dst),
+            (vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM)
+                | (vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB)
+                | (vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM)
+                | (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB)
+        )
+    } else {
+        false
+    }
 }
 
 fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
@@ -164,6 +226,7 @@ struct PresentJob {
     slot: usize,
     sync_cmd: CommandBuffer,
     src_image: vk::Image,
+    src_vk_format: vk::Format,
     src_width: u32,
     src_height: u32,
     overlays: Vec<OverlayLayer>,
@@ -186,7 +249,7 @@ struct PresentCore {
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     extent: vk::Extent2D,
-    needs_blit: bool,
+    surface_format: vk::SurfaceFormatKHR,
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; MAX_IN_FLIGHT],
     acquire_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
@@ -196,6 +259,7 @@ struct PresentCore {
     fence_needs_wait: [bool; MAX_IN_FLIGHT],
     present_semaphores: Vec<vk::Semaphore>,
     images_in_flight: Vec<Option<vk::Fence>>,
+    last_present_at: Option<std::time::Instant>,
     destroyed: bool,
 }
 
@@ -208,6 +272,30 @@ impl Drop for PresentCore {
 // SAFETY: `PresentCore` is moved once at construction onto its dedicated
 // `hm-vk-present` worker thread and never shared across threads concurrently.
 unsafe impl Send for PresentCore {}
+
+fn log_swapchain_diag(msg: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        extern "C" {
+            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+        }
+        if let Ok(cs) = std::ffi::CString::new(msg) {
+            unsafe {
+                hm_hw_log_str(cs.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
+#[inline]
+fn should_log_swapchain_err(counter: &std::sync::atomic::AtomicU32) -> bool {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    n < 8 || n % 120 == 0
+}
 
 #[cfg(target_os = "linux")]
 fn boost_present_thread_qos() {
@@ -271,6 +359,7 @@ pub struct OhosSwapchain {
     device: Device,
     staging_textures: [Option<Texture>; MAX_IN_FLIGHT],
     staging_extent: (u32, u32),
+    staging_format: PixelFormat,
     #[cfg_attr(target_os = "android", allow(dead_code))]
     src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
     shared: Arc<(Mutex<WorkerShared>, Condvar)>,
@@ -380,13 +469,56 @@ impl OhosSwapchain {
             }
         };
         let Some(chosen) = choose_surface_format(&formats) else {
-            return cleanup_surface(format!("no supported BGRA8/RGBA8 UNORM format in {formats:?}"));
+            static LOGGED_FMT_UNSUP: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if should_log_swapchain_err(&LOGGED_FMT_UNSUP) {
+                log_swapchain_diag(&format!(
+                    "[SWAPCHAIN] no supported BGRA8/RGBA8 format for {width}x{height}: {formats:?}"
+                ));
+            }
+            return cleanup_surface(format!(
+                "no supported BGRA8/RGBA8 UNORM format for {width}x{height} in {formats:?}"
+            ));
         };
+        if chosen.needs_blit || chosen.format.format != vk::Format::B8G8R8A8_UNORM {
+            static LOGGED_FMT_FALLBACK: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_FMT_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log_swapchain_diag(&format!(
+                    "[SWAPCHAIN] format fallback fmt={:?} color_space={:?} needs_blit={} extent={}x{}",
+                    chosen.format.format,
+                    chosen.format.color_space,
+                    u8::from(chosen.needs_blit),
+                    width,
+                    height
+                ));
+            }
+        }
 
-        let modes = unsafe {
-            surface_loader
-                .get_physical_device_surface_present_modes(physical, surface)
-                .unwrap_or_else(|_| vec![vk::PresentModeKHR::FIFO])
+        let modes = match unsafe {
+            surface_loader.get_physical_device_surface_present_modes(physical, surface)
+        } {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => {
+                static LOGGED_EMPTY_MODES: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_EMPTY_MODES.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log_swapchain_diag(
+                        "[SWAPCHAIN] surface returned empty present modes; falling back to FIFO",
+                    );
+                }
+                vec![vk::PresentModeKHR::FIFO]
+            }
+            Err(e) => {
+                static LOGGED_MODE_ERR: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_MODE_ERR.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log_swapchain_diag(&format!(
+                        "[SWAPCHAIN] get_physical_device_surface_present_modes failed ({e:?}); falling back to FIFO"
+                    ));
+                }
+                vec![vk::PresentModeKHR::FIFO]
+            }
         };
         let present_mode = choose_present_mode(&modes);
         let raw_extent = choose_extent(&caps, width, height);
@@ -442,7 +574,18 @@ impl OhosSwapchain {
             .with_loader_word(|| unsafe { swapchain_loader.create_swapchain(&create_info, None) })
         {
             Ok(sc) => sc,
-            Err(e) => return cleanup_surface(format!("vkCreateSwapchainKHR failed: {e:?}")),
+            Err(e) => {
+                static LOGGED_CREATE_ERR: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let msg = format!(
+                    "vkCreateSwapchainKHR failed: {e:?} (extent={}x{} fmt={:?} mode={:?} imgs={image_count})",
+                    extent.width, extent.height, chosen.format.format, present_mode
+                );
+                if should_log_swapchain_err(&LOGGED_CREATE_ERR) {
+                    log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+                }
+                return cleanup_surface(msg);
+            }
         };
 
         let images = match unsafe { swapchain_loader.get_swapchain_images(swapchain) } {
@@ -591,7 +734,7 @@ impl OhosSwapchain {
             swapchain,
             images,
             extent,
-            needs_blit: chosen.needs_blit,
+            surface_format: chosen.format,
             command_pool,
             command_buffers,
             acquire_semaphores,
@@ -600,6 +743,7 @@ impl OhosSwapchain {
             fence_needs_wait: [true; MAX_IN_FLIGHT],
             present_semaphores,
             images_in_flight,
+            last_present_at: None,
             destroyed: false,
         };
         let shared = Arc::new((
@@ -648,6 +792,7 @@ impl OhosSwapchain {
                 device: device.clone(),
                 staging_textures: std::array::from_fn(|_| None),
                 staging_extent: (0, 0),
+                staging_format: PixelFormat::BGRA8Unorm,
                 src_ready_semaphores,
                 shared,
                 worker: Some(worker),
@@ -703,7 +848,8 @@ impl OhosSwapchain {
             }
         }
 
-        if self.staging_extent != (src_width, src_height) {
+        let src_format = texture.pixel_format();
+        if self.staging_extent != (src_width, src_height) || self.staging_format != src_format {
             // Drain any in-flight presents before replacing staging textures.
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             while guard.slot_busy.iter().any(|&b| b) {
@@ -713,11 +859,12 @@ impl OhosSwapchain {
                 *tex = None;
             }
             self.staging_extent = (src_width, src_height);
+            self.staging_format = src_format;
         }
 
         if self.staging_textures[slot].is_none() {
             let mut desc = TextureDescriptor::texture_2d(
-                PixelFormat::BGRA8Unorm,
+                src_format,
                 u64::from(src_width),
                 u64::from(src_height),
                 false,
@@ -784,6 +931,7 @@ impl OhosSwapchain {
                 slot,
                 sync_cmd,
                 src_image,
+                src_vk_format: pixel_format_to_vk(src_format),
                 src_width,
                 src_height,
                 overlays,
@@ -848,6 +996,7 @@ impl OhosSwapchain {
                 slot,
                 sync_cmd,
                 src_image,
+                src_vk_format: pixel_format_to_vk(texture.pixel_format()),
                 src_width,
                 src_height,
                 overlays: Vec::new(),
@@ -921,6 +1070,7 @@ impl PresentCore {
             slot,
             sync_cmd,
             src_image,
+            src_vk_format,
             src_width,
             src_height,
             overlays,
@@ -931,6 +1081,9 @@ impl PresentCore {
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
+        static PRESENT_ERR_LOGS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+
         let t_enter = std::time::Instant::now();
         // Wait for the previous use of this slot (2 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
@@ -938,8 +1091,20 @@ impl PresentCore {
         // guarantees at least 2 free buffers so NativeWindowRequestBuffer
         // never hits 40601000 (NATIVE_ERROR_NO_BUFFER -> ERROR_SURFACE_LOST_KHR).
         if self.fence_needs_wait[slot] {
-            unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
-                .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
+            if let Err(e) = unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) } {
+                let msg = format!(
+                    "vkWaitForFences(slot={slot}) failed: {e:?} timeout_ms={} extent={}x{} src={}x{}",
+                    FENCE_TIMEOUT_NS / 1_000_000,
+                    self.extent.width,
+                    self.extent.height,
+                    src_width,
+                    src_height
+                );
+                if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                    log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+                }
+                return Err(msg);
+            }
         }
         let fence_us = t_enter.elapsed().as_micros() as u64;
 
@@ -948,11 +1113,29 @@ impl PresentCore {
         // compile or GPU work is still queued.
         let t_sched = std::time::Instant::now();
         #[cfg(target_os = "android")]
-        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
+        if let Err(e) = sync_cmd.wait_until_completed() {
+            let msg = format!(
+                "sync_cmd.wait_until_completed failed slot={slot} extent={}x{}: {e}",
+                self.extent.width, self.extent.height
+            );
+            if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+            }
+            return Err(msg);
+        }
         #[cfg(not(target_os = "android"))]
         let src_ready_sem = self.src_ready_semaphores[slot];
         #[cfg(not(target_os = "android"))]
-        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+        if let Err(e) = sync_cmd.wait_until_scheduled() {
+            let msg = format!(
+                "sync_cmd.wait_until_scheduled failed slot={slot} extent={}x{}: {e}",
+                self.extent.width, self.extent.height
+            );
+            if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+            }
+            return Err(msg);
+        }
         let sched_us = t_sched.elapsed().as_micros() as u64;
 
         static LOGGED_ACQUIRE_TUNE: std::sync::atomic::AtomicBool =
@@ -1008,10 +1191,25 @@ impl PresentCore {
         }
         let (image_index, acquire_suboptimal) = match acquire_result {
             Ok(pair) => pair,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
-                return Ok(2)
+            Err(e @ (vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR)) => {
+                if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                    log_swapchain_diag(&format!(
+                        "[SWAPCHAIN] acquire_next_image={e:?} slot={slot} extent={}x{} -> rc=2 (recreate)",
+                        self.extent.width, self.extent.height
+                    ));
+                }
+                return Ok(2);
             }
-            Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
+            Err(e) => {
+                let msg = format!(
+                    "vkAcquireNextImageKHR failed: {e:?} (slot={slot} extent={}x{} src={}x{})",
+                    self.extent.width, self.extent.height, src_width, src_height
+                );
+                if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                    log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+                }
+                return Err(msg);
+            }
         };
         let idx = image_index as usize;
         if idx >= self.images.len() {
@@ -1022,8 +1220,20 @@ impl PresentCore {
         // present semaphore.
         if let Some(prev_fence) = self.images_in_flight[idx] {
             if prev_fence != fence {
-                unsafe { vk_device.wait_for_fences(&[prev_fence], true, FENCE_TIMEOUT_NS) }
-                    .map_err(|e| format!("vkWaitForFences(image) failed: {e:?}"))?;
+                if let Err(e) =
+                    unsafe { vk_device.wait_for_fences(&[prev_fence], true, FENCE_TIMEOUT_NS) }
+                {
+                    let msg = format!(
+                        "vkWaitForFences(image={idx}) failed: {e:?} timeout_ms={} extent={}x{}",
+                        FENCE_TIMEOUT_NS / 1_000_000,
+                        self.extent.width,
+                        self.extent.height
+                    );
+                    if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                        log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+                    }
+                    return Err(msg);
+                }
             }
         }
 
@@ -1076,7 +1286,9 @@ impl PresentCore {
             ];
             vk_device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -1087,7 +1299,12 @@ impl PresentCore {
             let same_extent = src_width == self.extent.width && src_height == self.extent.height;
             let flip_180 = src_width > src_height;
             LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
-            if !self.needs_blit && same_extent && !flip_180 {
+            let direct_copy_ok = can_copy_without_conversion(
+                src_vk_format,
+                self.surface_format.format,
+                self.surface_format.color_space,
+            );
+            if direct_copy_ok && same_extent && !flip_180 {
                 let region = vk::ImageCopy {
                     src_subresource: subresource_layers,
                     src_offset: vk::Offset3D::default(),
@@ -1146,6 +1363,24 @@ impl PresentCore {
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &black,
                         &[range],
+                    );
+                    let clear_to_blit = [vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(dst_image)
+                        .subresource_range(range)];
+                    vk_device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &clear_to_blit,
                     );
                 }
                 let region = vk::ImageBlit {
@@ -1230,6 +1465,7 @@ impl PresentCore {
                 vk_device.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
                         | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
@@ -1288,7 +1524,9 @@ impl PresentCore {
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -1320,7 +1558,9 @@ impl PresentCore {
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -1372,7 +1612,12 @@ impl PresentCore {
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
             })
         };
-        crate::gpu::record_frame_time_us(t0.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        let now = std::time::Instant::now();
+        let frame_us = match self.last_present_at.replace(now) {
+            Some(prev) => now.saturating_duration_since(prev).as_micros().min(250_000) as u32,
+            None => now.saturating_duration_since(t0).as_micros().min(u32::MAX as u128) as u32,
+        };
+        crate::gpu::record_frame_time_us(frame_us);
         if present_res.is_err() && !self.fence_needs_wait[slot] {
             self.images_in_flight[idx] = None;
         }
@@ -1380,8 +1625,25 @@ impl PresentCore {
         match present_res {
             Ok(false) => Ok(if acquire_suboptimal { 1 } else { 0 }),
             Ok(true) => Ok(1),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(2),
-            Err(e) => Err(format!("vkQueueSubmit/vkQueuePresentKHR failed: {e:?}")),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                    log_swapchain_diag(&format!(
+                        "[SWAPCHAIN] queue_present=ERROR_OUT_OF_DATE_KHR slot={slot} idx={idx} extent={}x{} -> rc=2",
+                        self.extent.width, self.extent.height
+                    ));
+                }
+                Ok(2)
+            }
+            Err(e) => {
+                let msg = format!(
+                    "vkQueueSubmit/vkQueuePresentKHR failed: {e:?} (slot={slot} idx={idx} extent={}x{})",
+                    self.extent.width, self.extent.height
+                );
+                if should_log_swapchain_err(&PRESENT_ERR_LOGS) {
+                    log_swapchain_diag(&format!("[SWAPCHAIN] {msg}"));
+                }
+                Err(msg)
+            }
         }
     }
 
@@ -1642,5 +1904,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(choose_image_count(&uncapped), 3);
+    }
+
+    #[test]
+    fn copy_vs_blit_handles_channel_swizzle_and_srgb_twins() {
+        let srgb_cs = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        assert!(can_copy_without_conversion(
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::B8G8R8A8_UNORM,
+            srgb_cs
+        ));
+        assert!(can_copy_without_conversion(
+            vk::Format::B8G8R8A8_SRGB,
+            vk::Format::B8G8R8A8_UNORM,
+            srgb_cs
+        ));
+        assert!(!can_copy_without_conversion(
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_UNORM,
+            srgb_cs
+        ));
+        assert!(!can_copy_without_conversion(
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::B8G8R8A8_UNORM,
+            srgb_cs
+        ));
     }
 }

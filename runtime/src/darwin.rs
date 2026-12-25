@@ -1399,6 +1399,8 @@ impl Process {
         };
         let bytes = port.to_le_bytes();
         if unsafe { copy_out(self.host_context, out_ptr, bytes.as_ptr(), bytes.len()) } != 0 {
+            let _ = self.ports.deallocate(port);
+            self.finish_send_release(port, 0);
             return self.complete_bsd_errno(frame, Errno::Efault);
         }
         self.complete_bsd_ok(frame, 0)
@@ -1409,6 +1411,9 @@ impl Process {
             return self.complete_bsd_errno(frame, Errno::Enosys);
         };
         let port = frame.arguments[0] as u32;
+        if port == 0 || !self.ports.has_send(port) {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        }
         let Some((host_fd, path, kind)) = self.mach_hub.lookup_fileport(self.pid, port) else {
             return self.complete_bsd_errno(frame, Errno::Einval);
         };
@@ -1424,6 +1429,64 @@ impl Process {
             return self.complete_bsd_errno(frame, Errno::Emfile);
         };
         self.complete_bsd_ok(frame, u64::from(guest_fd))
+    }
+
+    fn dispatch_truncate(&self, frame: &mut TrapFrame) -> Option<bool> {
+        let (Some(open), Some(close), Some(trunc)) = (self.open, self.close, self.file_truncate)
+        else {
+            return None;
+        };
+        let length = frame.arguments[1];
+        if (length as i64) < 0 {
+            return Some(self.complete_bsd_errno(frame, Errno::Einval));
+        }
+        let mut path = [0u8; 1024];
+        let mut length_bytes = match Self::copy_in_cstr(self, frame.arguments[0], &mut path) {
+            Ok(n) => n,
+            Err(code) => return Some(self.complete_bsd_err(frame, code)),
+        };
+        if length_bytes > 0 && path[0] != b'/' {
+            let cwd = vpm_proc::cwd_of(self.pid);
+            let base = cwd.trim_end_matches('/');
+            let new_len = base.len() + 1 + length_bytes;
+            if new_len >= path.len() {
+                return Some(self.complete_bsd_errno(frame, Errno::Enametoolong));
+            }
+            let mut combined = [0u8; 1024];
+            combined[..base.len()].copy_from_slice(base.as_bytes());
+            combined[base.len()] = b'/';
+            combined[base.len() + 1..new_len].copy_from_slice(&path[..length_bytes]);
+            path = combined;
+            length_bytes = new_len;
+        }
+        let mut host_fd = -1i32;
+        const O_WRONLY: u32 = 0x1;
+        let open_err = unsafe {
+            open(
+                self.host_context,
+                AT_FDCWD,
+                path.as_ptr(),
+                length_bytes,
+                O_WRONLY,
+                0,
+                &mut host_fd,
+            )
+        };
+        if open_err != 0 || host_fd < 0 {
+            return Some(self.complete_bsd_err(
+                frame,
+                if open_err != 0 {
+                    open_err
+                } else {
+                    Errno::Eio.code()
+                },
+            ));
+        }
+        let trunc_err = unsafe { trunc(self.host_context, host_fd, length) };
+        unsafe {
+            close(self.host_context, host_fd);
+        }
+        Some(self.complete_bsd_status(frame, trunc_err))
     }
 
     fn dispatch_readv(&self, frame: &mut TrapFrame) -> bool {
@@ -3399,7 +3462,9 @@ impl Process {
             | Syscall::Graftdmg
             | Syscall::Ungraftdmg => self.complete_bsd_errno(frame, Errno::Enosys),
             Syscall::Socketpair => self.dispatch_socketpair(frame),
-            Syscall::Truncate => self.complete_unsupported(frame, syscall.raw()),
+            Syscall::Truncate => self
+                .dispatch_truncate(frame)
+                .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
 
             // Aliases collapsed by `Syscall::normalize` above.
             Syscall::WriteNocancel
@@ -3547,7 +3612,15 @@ pub unsafe extern "C" fn hm_process_set_executable(
         process.executable = path;
         process.executable_len = length;
         if !path.is_null() && length > 0 {
-            let _ = std::slice::from_raw_parts(path as *const u8, length);
+            let bytes = std::slice::from_raw_parts(path as *const u8, length);
+            if xpc::is_standalone_bootstrap() {
+                if let Ok(exe_str) = std::str::from_utf8(bytes) {
+                    let _ = crate::services::populate_standalone_app_record(
+                        &process.bootstrap_namespace,
+                        exe_str,
+                    );
+                }
+            }
         }
     }
 }
@@ -3646,10 +3719,16 @@ pub unsafe extern "C" fn hm_process_set_display(
             && native_scale.is_finite()
             && native_scale > 0.0
         {
+            let effective_scale = if width < 1000 && scale > 2.0 { 2.0 } else { scale };
+            let effective_native = if width < 1000 && native_scale > 2.0 {
+                2.0
+            } else {
+                native_scale
+            };
             process.display_width = width;
             process.display_height = height;
-            process.display_scale = scale;
-            process.display_native_scale = native_scale;
+            process.display_scale = effective_scale;
+            process.display_native_scale = effective_native;
         }
     }
 }

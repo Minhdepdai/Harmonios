@@ -14,8 +14,8 @@ use crate::darwin::xpc::{console_line, word};
 use crate::darwin::Process;
 use crate::xpc::{XpcDecoder, XpcReplyBuilder, XPC_MAGIC};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::RwLock;
 
 const XPC_PIPE_REQUEST: u32 = 0x4000_0000;
 const XPC_PIPE_REPLY: u32 = 0x2000_0000;
@@ -33,7 +33,7 @@ pub const SERVICE_NAMES: [&str; 5] = [
     "com.apple.lsd.icons",
 ];
 
-const BUILTIN_URL_SCHEMES: [&str; 4] = ["http", "https", "tel", "mailto"];
+const BUILTIN_URL_SCHEMES: [&str; 6] = ["http", "https", "tel", "mailto", "sms", "app-settings"];
 
 /// Metadata for an installed application registered with LaunchServices.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +121,10 @@ impl LaunchServicesState {
         self.records.values().find(|r| r.bundle_path == bundle_path)
     }
 
+    pub fn first_record(&self) -> Option<&AppRecord> {
+        self.records.values().next()
+    }
+
     pub fn lookup_url_scheme(&self, scheme: &str) -> Option<&AppRecord> {
         let lower = scheme.trim().to_ascii_lowercase();
         let bundle_id = self.scheme_index.get(&lower)?;
@@ -141,14 +145,17 @@ enum LsdOperation<'a> {
     AdvertisingIdentifier,
     CanOpenUrl,
     OpenUrl,
+    UrlSchemeQuery,
     BundleQuery,
+    Ack,
     Unknown(&'a str),
 }
 
 #[derive(Debug)]
 pub struct LaunchServicesDaemonService {
     port: AtomicU32,
-    state: Mutex<LaunchServicesState>,
+    calls: AtomicUsize,
+    state: RwLock<LaunchServicesState>,
 }
 
 impl Default for LaunchServicesDaemonService {
@@ -161,70 +168,82 @@ impl LaunchServicesDaemonService {
     pub fn new() -> Self {
         Self {
             port: AtomicU32::new(0),
-            state: Mutex::new(LaunchServicesState::new()),
+            calls: AtomicUsize::new(0),
+            state: RwLock::new(LaunchServicesState::new()),
         }
     }
 
     /// Register or update an application record and its URL schemes.
     pub fn register_app(&self, record: AppRecord) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.register_app(record);
-        }
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_app(record);
     }
 
     /// Remove an application record by bundle identifier.
     pub fn unregister_app(&self, bundle_id: &str) -> bool {
         self.state
-            .lock()
-            .map(|mut guard| guard.unregister_app(bundle_id))
-            .unwrap_or(false)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unregister_app(bundle_id)
     }
 
     /// Look up an application record by `bundle_id`.
     pub fn lookup_bundle(&self, bundle_id: &str) -> Option<AppRecord> {
         self.state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.lookup_bundle(bundle_id).cloned())
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_bundle(bundle_id)
+            .cloned()
     }
 
     /// Look up an application record by `bundle_path`.
     pub fn lookup_by_path(&self, bundle_path: &str) -> Option<AppRecord> {
         self.state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.lookup_by_path(bundle_path).cloned())
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_by_path(bundle_path)
+            .cloned()
+    }
+
+    /// Return the first registered application record (used for current-process queries).
+    pub fn first_registered_app(&self) -> Option<AppRecord> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_record()
+            .cloned()
     }
 
     /// Look up the application record handling a given URL scheme.
     pub fn lookup_url_scheme(&self, scheme: &str) -> Option<AppRecord> {
         self.state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.lookup_url_scheme(scheme).cloned())
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_url_scheme(scheme)
+            .cloned()
     }
 
     /// Check whether a URL or bare scheme is openable (`http`, `https`, `tel`, `mailto`,
-    /// or any scheme registered via `register_app`).
+    /// `sms`, `app-settings`, or any scheme registered via `register_app`).
     pub fn can_open_url(&self, url_or_scheme: &str) -> bool {
         let Some(scheme) = Self::extract_url_scheme(url_or_scheme) else {
             return false;
         };
         self.state
-            .lock()
-            .map(|guard| guard.can_open_scheme(scheme))
-            .unwrap_or(false)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .can_open_scheme(scheme)
     }
 
     /// Return `(advertising_identifier_uuid, is_advertising_tracking_enabled)`.
     pub fn advertising_identifier(&self) -> (String, bool) {
-        if let Ok(guard) = self.state.lock() {
-            if !guard.advertising_tracking_enabled {
-                return (ZERO_ADVERTISING_IDENTIFIER.to_string(), false);
-            }
-            return (guard.advertising_identifier.clone(), true);
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.advertising_tracking_enabled {
+            return (ZERO_ADVERTISING_IDENTIFIER.to_string(), false);
         }
-        (ZERO_ADVERTISING_IDENTIFIER.to_string(), false)
+        (guard.advertising_identifier.clone(), true)
     }
 
     /// Generate a deterministic RFC-4122 v4 UUID string from a seed.
@@ -301,9 +320,14 @@ impl LaunchServicesDaemonService {
             b"getAdvertisingIdentifier".as_slice(),
             b"canOpenURL".as_slice(),
             b"openURL".as_slice(),
+            b"lookupURLScheme".as_slice(),
+            b"urlScheme".as_slice(),
+            b"scheme".as_slice(),
             b"getBundleRecord".as_slice(),
             b"lookupBundle".as_slice(),
             b"bundleIdentifier".as_slice(),
+            b"bundleID".as_slice(),
+            b"bundlePath".as_slice(),
             b"mapdb".as_slice(),
         ] {
             if XpcDecoder::dictionary_get(root, key).is_some() {
@@ -339,12 +363,29 @@ impl LaunchServicesDaemonService {
 
         if let Some(name) = op_name {
             return match name {
-                "advertisingidentifiers" | "getAdvertisingIdentifier" => {
-                    LsdOperation::AdvertisingIdentifier
+                "advertisingidentifiers"
+                | "getAdvertisingIdentifier"
+                | "getAdvertisingIdentifier:"
+                | "advertisingIdentifier" => LsdOperation::AdvertisingIdentifier,
+                "canOpenURL" | "canOpenURL:" | "canOpenURLScheme" | "isURLSchemeSupported" => {
+                    LsdOperation::CanOpenUrl
                 }
-                "canOpenURL" => LsdOperation::CanOpenUrl,
-                "openURL" => LsdOperation::OpenUrl,
-                "getBundleRecord" | "lookupBundle" | "mapdb" => LsdOperation::BundleQuery,
+                "openURL" | "openURL:" | "openSensitiveURL:withOptions:" => LsdOperation::OpenUrl,
+                "lookupURLScheme"
+                | "queryURLScheme"
+                | "applicationForURLScheme"
+                | "applicationForURLScheme:"
+                | "urlSchemes" => LsdOperation::UrlSchemeQuery,
+                "getBundleRecord"
+                | "getBundleRecordForCurrentProcess"
+                | "bundleRecordForCurrentProcess"
+                | "bundleRecordForBundleIdentifier:"
+                | "applicationRecordForBundleIdentifier:"
+                | "currentApplicationRecord"
+                | "getApplicationRecord"
+                | "lookupBundle"
+                | "mapdb" => LsdOperation::BundleQuery,
+                "modifydb" | "icons" | "getIcon" => LsdOperation::Ack,
                 other => LsdOperation::Unknown(other),
             };
         }
@@ -360,11 +401,18 @@ impl LaunchServicesDaemonService {
         if XpcDecoder::dictionary_get(root, b"openURL").is_some() {
             return LsdOperation::OpenUrl;
         }
+        if XpcDecoder::dictionary_get(root, b"lookupURLScheme").is_some()
+            || XpcDecoder::dictionary_get(root, b"urlScheme").is_some()
+            || XpcDecoder::dictionary_get(root, b"scheme").is_some()
+        {
+            return LsdOperation::UrlSchemeQuery;
+        }
         if XpcDecoder::dictionary_get(root, b"getBundleRecord").is_some()
             || XpcDecoder::dictionary_get(root, b"lookupBundle").is_some()
             || XpcDecoder::dictionary_get(root, b"mapdb").is_some()
             || XpcDecoder::dictionary_get(root, b"bundleIdentifier").is_some()
             || XpcDecoder::dictionary_get(root, b"bundleID").is_some()
+            || XpcDecoder::dictionary_get(root, b"bundlePath").is_some()
         {
             return LsdOperation::BundleQuery;
         }
@@ -400,7 +448,14 @@ impl LaunchServicesDaemonService {
             LsdOperation::CanOpenUrl | LsdOperation::OpenUrl => {
                 let url = Self::first_string(
                     root,
-                    &[b"url", b"URL", b"canOpenURL", b"openURL", b"scheme"],
+                    &[
+                        b"url",
+                        b"URL",
+                        b"canOpenURL",
+                        b"openURL",
+                        b"urlScheme",
+                        b"scheme",
+                    ],
                 )
                 .unwrap_or("");
                 let allowed = self.can_open_url(url);
@@ -410,6 +465,34 @@ impl LaunchServicesDaemonService {
                     builder.put_bool(b"canOpen", allowed)?;
                 } else {
                     builder.put_bool(b"success", allowed)?;
+                }
+                builder.put_int64(b"error", 0)?;
+                builder.finish()
+            }
+            LsdOperation::UrlSchemeQuery => {
+                let raw = Self::first_string(
+                    root,
+                    &[b"urlScheme", b"scheme", b"lookupURLScheme", b"url", b"URL"],
+                )
+                .unwrap_or("");
+                let scheme = Self::extract_url_scheme(raw).unwrap_or("");
+                let allowed = self.can_open_url(raw);
+                let record = if !scheme.is_empty() {
+                    self.lookup_url_scheme(scheme)
+                } else {
+                    None
+                };
+                let mut builder = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
+                builder.set_message_id(msg_id);
+                builder.put_bool(b"canOpen", allowed)?;
+                if let Some(rec) = record {
+                    builder.put_string(b"bundleIdentifier", rec.bundle_id.as_bytes())?;
+                    builder.put_string(b"bundlePath", rec.bundle_path.as_bytes())?;
+                    builder.put_string(b"containerPath", rec.container_path.as_bytes())?;
+                    builder.put_string(b"version", rec.version.as_bytes())?;
+                    builder.put_bool(b"found", true)?;
+                } else {
+                    builder.put_bool(b"found", allowed)?;
                 }
                 builder.put_int64(b"error", 0)?;
                 builder.finish()
@@ -435,7 +518,7 @@ impl LaunchServicesDaemonService {
                 } else if !bundle_path.is_empty() {
                     self.lookup_by_path(bundle_path)
                 } else {
-                    None
+                    self.first_registered_app()
                 };
 
                 let mut builder = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
@@ -453,6 +536,12 @@ impl LaunchServicesDaemonService {
                     builder.put_string(b"version", b"")?;
                     builder.put_bool(b"found", false)?;
                 }
+                builder.put_int64(b"error", 0)?;
+                builder.finish()
+            }
+            LsdOperation::Ack => {
+                let mut builder = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
+                builder.set_message_id(msg_id);
                 builder.put_int64(b"error", 0)?;
                 builder.finish()
             }
@@ -482,7 +571,7 @@ impl SystemService for LaunchServicesDaemonService {
         }
         let candidate = process.ports.construct(0x10).ok()?;
         match self.port.compare_exchange(
-            0,
+            existing,
             candidate,
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -508,19 +597,22 @@ impl SystemService for LaunchServicesDaemonService {
         }
         let reply_port = word(request, 12)?;
         if reply_port == 0 {
-            return None;
+            return Some(MachServiceResult::Accepted);
         }
         let id = word(request, 20)?;
         let payload = Self::xpc_payload(request)?;
         let is_pipe = id == XPC_PIPE_REQUEST;
         let len = self.dispatch_xpc_payload(payload, reply_port, is_pipe, reply_buf)?;
-        console_line(
-            process,
-            format_args!(
-                "[lsd] handle_mach id=0x{:x} reply=0x{:x} len={}",
-                id, reply_port, len
-            ),
-        );
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        if call < 8 {
+            console_line(
+                process,
+                format_args!(
+                    "[lsd] handle_mach id=0x{:x} reply=0x{:x} len={}",
+                    id, reply_port, len
+                ),
+            );
+        }
         Some(MachServiceResult::Reply(len))
     }
 
@@ -763,6 +855,56 @@ mod tests {
             XpcDecoder::dictionary_get(root, b"XPCErrorDescription")
                 .and_then(XpcDecoder::string),
             Some("Service unavailable")
+        );
+    }
+
+    #[test]
+    fn url_scheme_query_and_current_process_bundle_lookup() {
+        let svc = LaunchServicesDaemonService::new();
+        svc.register_app(AppRecord::new(
+            "com.example.Current",
+            "/Applications/Current.app",
+            "/HarmoniosData/Containers/com.example.Current",
+            "4.0",
+            vec!["currapp".to_string()],
+        ));
+
+        let scheme_payload = build_xpc_request(|b| {
+            b.put_string(b"operation", b"lookupURLScheme")?;
+            b.put_string(b"urlScheme", b"currapp")
+        });
+        let mut reply = [0u8; 512];
+        let len = svc
+            .dispatch_xpc_payload(&scheme_payload, 0x2003, false, &mut reply)
+            .expect("scheme reply");
+        let root = XpcDecoder::parse_root(&reply[24..len]).expect("parse scheme reply");
+        assert_eq!(
+            XpcDecoder::dictionary_get(root, b"canOpen").and_then(XpcDecoder::bool_val),
+            Some(true)
+        );
+        assert_eq!(
+            XpcDecoder::dictionary_get(root, b"bundleIdentifier").and_then(XpcDecoder::string),
+            Some("com.example.Current")
+        );
+        assert_eq!(
+            XpcDecoder::dictionary_get(root, b"error").and_then(XpcDecoder::int64),
+            Some(0)
+        );
+
+        let curr_payload = build_xpc_request(|b| {
+            b.put_string(b"selector", b"bundleRecordForCurrentProcess")
+        });
+        let len = svc
+            .dispatch_xpc_payload(&curr_payload, 0x2003, false, &mut reply)
+            .expect("current bundle reply");
+        let root = XpcDecoder::parse_root(&reply[24..len]).expect("parse current bundle reply");
+        assert_eq!(
+            XpcDecoder::dictionary_get(root, b"bundleIdentifier").and_then(XpcDecoder::string),
+            Some("com.example.Current")
+        );
+        assert_eq!(
+            XpcDecoder::dictionary_get(root, b"found").and_then(XpcDecoder::bool_val),
+            Some(true)
         );
     }
 }

@@ -25,6 +25,8 @@ extern "C" const char *hm_metal_objc_last_error();
 namespace hm::probe {
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+void *BuildCompleteStandaloneTraitCollection(GuestSceneCalls &calls, void *baseTraits);
+
 namespace {
 
 enum LinkedKitFlag : uint32_t {
@@ -726,6 +728,801 @@ static void InstallLayoutConstraintDiag(GuestSceneCalls &calls)
     (void)setImp(m, reinterpret_cast<void *>(&Holder::Hook));
 }
 
+struct StandaloneNavGuardState {
+    std::atomic<uint64_t> sessionKey{0};
+    std::atomic<uint64_t> origPush{0};
+    std::atomic<uint64_t> origSetVCs{0};
+    std::atomic<uint64_t> origPresent{0};
+    std::atomic<uint64_t> origReload1{0};
+    std::atomic<uint64_t> origReload2{0};
+    std::atomic<uint64_t> origRkw{0};
+    std::atomic<uint64_t> origExRaise{0};
+    std::atomic<uint64_t> origExRaiseFmtArgs{0};
+    std::atomic<uint64_t> origHandleFailure{0};
+    std::atomic<uint64_t> origInsertArranged{0};
+    std::atomic<uint64_t> origSetActive{0};
+    std::atomic<uint64_t> origActivateAll{0};
+    std::atomic<void *> objGetClass{nullptr};
+    std::atomic<void *> msgSend0{nullptr};
+    std::atomic<void *> clsLayoutGuide{nullptr};
+    std::atomic<void *> clsButtonBarBtn{nullptr};
+    std::atomic<void *> clsButtonBarStack{nullptr};
+    std::atomic<void *> selFirstItem{nullptr};
+    std::atomic<void *> selSecondItem{nullptr};
+    std::atomic<void *> selOwningView{nullptr};
+    std::atomic<void *> selSuperview{nullptr};
+    std::atomic<void *> selRespondsTo{nullptr};
+    std::atomic<void *> selObjAtIdx{nullptr};
+    std::atomic<void *> selCount{nullptr};
+    std::atomic<void *> selAddObject{nullptr};
+    std::atomic<void *> clsMutArray{nullptr};
+    std::atomic<void *> selArray{nullptr};
+};
+static StandaloneNavGuardState gNavGuard;
+
+static bool IsBenignStandaloneLayoutExceptionMsg(const char *msg)
+{
+    if (!msg) return false;
+    return std::strstr(msg, "Cannot activate a nil constraint") != nullptr ||
+           std::strstr(msg, "MaskIV_Leading_BIB_Leadinng") != nullptr ||
+           std::strstr(msg, "Unable to activate constraint with anchors") != nullptr ||
+           std::strstr(msg, "no common ancestor") != nullptr ||
+           std::strstr(msg, "On non-optimal path") != nullptr ||
+           std::strstr(msg, "Minimizer") != nullptr;
+}
+
+static bool IsOrphanBarOrGuideConstraint(void *constraint)
+{
+    using ObjGetClassFn = void *(*)(void *);
+    using MsgSend0Fn = void *(*)(void *, void *);
+    using RespondsFn = bool (*)(void *, void *, void *);
+    const auto msgSend0 = reinterpret_cast<MsgSend0Fn>(gNavGuard.msgSend0.load(std::memory_order_acquire));
+    const auto objGetClass = reinterpret_cast<ObjGetClassFn>(gNavGuard.objGetClass.load(std::memory_order_acquire));
+    if (!constraint || !msgSend0 || !objGetClass) return false;
+    const auto responds = reinterpret_cast<RespondsFn>(msgSend0);
+    void *selFirst = gNavGuard.selFirstItem.load(std::memory_order_acquire);
+    void *selSecond = gNavGuard.selSecondItem.load(std::memory_order_acquire);
+    void *selOwning = gNavGuard.selOwningView.load(std::memory_order_acquire);
+    void *selSuper = gNavGuard.selSuperview.load(std::memory_order_acquire);
+    void *selResp = gNavGuard.selRespondsTo.load(std::memory_order_acquire);
+    if (!selFirst || !selSecond || !selOwning || !selSuper || !selResp) return false;
+
+    void *first = msgSend0(constraint, selFirst);
+    void *second = msgSend0(constraint, selSecond);
+    if (!first || !second) return false;
+    void *c1 = objGetClass(first);
+    void *c2 = objGetClass(second);
+    const bool g1 = responds(first, selResp, selOwning);
+    const bool g2 = responds(second, selResp, selOwning);
+    void *btnCls = gNavGuard.clsButtonBarBtn.load(std::memory_order_acquire);
+    void *stkCls = gNavGuard.clsButtonBarStack.load(std::memory_order_acquire);
+    if (!g1 && !g2 && c1 != btnCls && c2 != btnCls && c1 != stkCls && c2 != stkCls) {
+        return false;
+    }
+    auto owningOrRoot = [&](void *item, bool isGuide) -> void * {
+        void *view = isGuide ? msgSend0(item, selOwning) : item;
+        if (!view || !responds(view, selResp, selSuper)) return nullptr;
+        void *cur = view;
+        for (int depth = 0; depth < 32; ++depth) {
+            if (!responds(cur, selResp, selSuper)) break;
+            void *sup = msgSend0(cur, selSuper);
+            if (!sup) break;
+            cur = sup;
+        }
+        return cur;
+    };
+    void *r1 = owningOrRoot(first, g1);
+    void *r2 = owningOrRoot(second, g2);
+    return !r1 || !r2 || (r1 != r2);
+}
+
+static void InstallStandaloneNavAndKeyboardGuards(GuestSceneCalls &calls)
+{
+    if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) || hm_vpm_simulator_active()) {
+        return;
+    }
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetClassMethodFn = void *(*)(void *, void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getClassMethod = reinterpret_cast<GetClassMethodFn>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImp) return;
+
+    const uint64_t sessKey = CurrentSession().g_guestBegin ? CurrentSession().g_guestBegin : CurrentSession().logicalPid;
+    if (sessKey != 0 && gNavGuard.sessionKey.exchange(sessKey, std::memory_order_acq_rel) != sessKey) {
+        gNavGuard.origPush.store(0, std::memory_order_release);
+        gNavGuard.origSetVCs.store(0, std::memory_order_release);
+        gNavGuard.origPresent.store(0, std::memory_order_release);
+        gNavGuard.origReload1.store(0, std::memory_order_release);
+        gNavGuard.origReload2.store(0, std::memory_order_release);
+        gNavGuard.origRkw.store(0, std::memory_order_release);
+        gNavGuard.origExRaise.store(0, std::memory_order_release);
+        gNavGuard.origExRaiseFmtArgs.store(0, std::memory_order_release);
+        gNavGuard.origHandleFailure.store(0, std::memory_order_release);
+        gNavGuard.origInsertArranged.store(0, std::memory_order_release);
+        gNavGuard.origSetActive.store(0, std::memory_order_release);
+        gNavGuard.origActivateAll.store(0, std::memory_order_release);
+    }
+
+    auto installIfUnset = [&](std::atomic<uint64_t> &slot, void *m, void *hookPtr) {
+        if (!m || !hookPtr || slot.load(std::memory_order_acquire)) return;
+        SyncCurrentGuestX18();
+        void *prev = setImp(m, hookPtr);
+        if (prev && prev != hookPtr) {
+            slot.store(reinterpret_cast<uint64_t>(prev), std::memory_order_release);
+        }
+    };
+
+    if (void *navCls = calls.getClass("UINavigationController")) {
+        auto pushHook = +[](void *selfObj, void *selObj, void *vc, bool animated) {
+            using OrigFn = void (*)(void *, void *, void *, bool);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origPush.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !vc) return;
+            GuestX18Guard x18Guard;
+            static std::atomic<uint32_t> sLogs{0};
+            if (sLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                GuestSceneCalls c;
+                const char *vcCls = c.getClassName(c.getObjectClass(vc));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "[TUNE] nav_push nav=%{public}p vc=%{public}p(%{public}s) animated=%{public}d",
+                    selfObj, vc, vcCls ? vcCls : "?", animated ? 1 : 0);
+            }
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, vc, animated);
+        };
+        installIfUnset(gNavGuard.origPush, getMethod(navCls, calls.selector("pushViewController:animated:")),
+            reinterpret_cast<void *>(+pushHook));
+
+        auto setVCsHook = +[](void *selfObj, void *selObj, void *vcs, bool animated) {
+            using OrigFn = void (*)(void *, void *, void *, bool);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origSetVCs.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !vcs) return;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, vcs, animated);
+        };
+        installIfUnset(gNavGuard.origSetVCs, getMethod(navCls, calls.selector("setViewControllers:animated:")),
+            reinterpret_cast<void *>(+setVCsHook));
+    }
+
+    if (void *vcCls = calls.getClass("UIViewController")) {
+        auto presentHook = +[](void *selfObj, void *selObj, void *vc, bool animated, void *completion) {
+            using OrigFn = void (*)(void *, void *, void *, bool, void *);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origPresent.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !vc) return;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, vc, animated, completion);
+        };
+        installIfUnset(gNavGuard.origPresent, getMethod(vcCls, calls.selector("presentViewController:animated:completion:")),
+            reinterpret_cast<void *>(+presentHook));
+    }
+
+    if (void *ksdCls = calls.getClass("UIKeyboardSceneDelegate")) {
+        auto reload1Hook = +[](void *selfObj, void *selObj, void *responder) {
+            using OrigFn = void (*)(void *, void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origReload1.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !responder) return;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, responder);
+        };
+        installIfUnset(gNavGuard.origReload1, getMethod(ksdCls, calls.selector("_reloadInputViewsForResponder:")),
+            reinterpret_cast<void *>(+reload1Hook));
+
+        auto reload2Hook = +[](void *selfObj, void *selObj, void *responder) {
+            using OrigFn = void (*)(void *, void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origReload2.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !responder) return;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, responder);
+        };
+        installIfUnset(gNavGuard.origReload2, getMethod(ksdCls, calls.selector("_reloadInputViewsForKeyWindowSceneResponder:")),
+            reinterpret_cast<void *>(+reload2Hook));
+    }
+
+    if (getClassMethod) {
+        if (void *rkwCls = calls.getClass("UIRemoteKeyboardWindow")) {
+            auto rkwHook = +[](void *selfObj, void *selObj, void *screen, bool create) -> void * {
+                using OrigFn = void *(*)(void *, void *, void *, bool);
+                auto orig = reinterpret_cast<OrigFn>(gNavGuard.origRkw.load(std::memory_order_acquire));
+                if (!orig || !screen) return nullptr;
+                GuestX18Guard x18Guard;
+                SyncCurrentGuestX18();
+                return orig(selfObj, selObj, screen, create);
+            };
+            installIfUnset(gNavGuard.origRkw,
+                getClassMethod(rkwCls, calls.selector("remoteKeyboardWindowForScreen:create:")),
+                reinterpret_cast<void *>(+rkwHook));
+        }
+    }
+
+    if (void *exCls = calls.getClass("NSException")) {
+        auto raiseHook = +[](void *selfObj, void *selObj) {
+            using OrigFn = void (*)(void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origExRaise.load(std::memory_order_acquire));
+            if (!orig || !selfObj) return;
+            GuestX18Guard x18Guard;
+            GuestSceneCalls c;
+            void *reasonObj = c.callObject(selfObj, "reason");
+            const char *reason = reasonObj ?
+                reinterpret_cast<const char *>(c.callObject(reasonObj, "UTF8String")) : nullptr;
+            if (IsBenignStandaloneLayoutExceptionMsg(reason)) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosException",
+                    "[TUNE] suppressed_layout_exception reason=%{public}s", reason);
+                return;
+            }
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj);
+        };
+        installIfUnset(gNavGuard.origExRaise, getMethod(exCls, calls.selector("raise")),
+            reinterpret_cast<void *>(+raiseHook));
+
+        if (getClassMethod) {
+            auto raiseFmtHook = +[](void *selfObj, void *selObj, void *nameObj, void *fmtObj, void *argsPtr) {
+                using OrigFn = void (*)(void *, void *, void *, void *, void *);
+                auto orig = reinterpret_cast<OrigFn>(gNavGuard.origExRaiseFmtArgs.load(std::memory_order_acquire));
+                if (!orig) return;
+                GuestX18Guard x18Guard;
+                GuestSceneCalls c;
+                const char *fmt = fmtObj ?
+                    reinterpret_cast<const char *>(c.callObject(fmtObj, "UTF8String")) : nullptr;
+                if (IsBenignStandaloneLayoutExceptionMsg(fmt)) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosException",
+                        "[TUNE] suppressed_raise_fmt fmt=%{public}s", fmt);
+                    return;
+                }
+                SyncCurrentGuestX18();
+                orig(selfObj, selObj, nameObj, fmtObj, argsPtr);
+            };
+            installIfUnset(gNavGuard.origExRaiseFmtArgs,
+                getClassMethod(exCls, calls.selector("raise:format:arguments:")),
+                reinterpret_cast<void *>(+raiseFmtHook));
+        }
+    }
+
+    if (void *ahCls = calls.getClass("NSAssertionHandler")) {
+        auto ahHook = +[](void *selfObj, void *selObj, void *methodSel, void *obj,
+                          void *fileObj, long line, void *descObj) {
+            using OrigFn = void (*)(void *, void *, void *, void *, void *, long, void *);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origHandleFailure.load(std::memory_order_acquire));
+            GuestX18Guard x18Guard;
+            GuestSceneCalls c;
+            const char *desc = descObj ?
+                reinterpret_cast<const char *>(c.callObject(descObj, "UTF8String")) : nullptr;
+            if (IsBenignStandaloneLayoutExceptionMsg(desc)) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosException",
+                    "[TUNE] suppressed_assertion desc=%{public}s", desc);
+                return;
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosException",
+                "[TUNE] assertion_passthrough desc=%{public}s", desc ? desc : "null");
+            if (orig) {
+                SyncCurrentGuestX18();
+                orig(selfObj, selObj, methodSel, obj, fileObj, line, descObj);
+            }
+        };
+        installIfUnset(gNavGuard.origHandleFailure,
+            getMethod(ahCls, calls.selector("handleFailureInMethod:object:file:lineNumber:description:")),
+            reinterpret_cast<void *>(+ahHook));
+    }
+
+    if (void *svCls = calls.getClass("UIStackView")) {
+        auto insertHook = +[](void *selfObj, void *selObj, void *view, unsigned long index) {
+            using OrigFn = void (*)(void *, void *, void *, unsigned long);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origInsertArranged.load(std::memory_order_acquire));
+            if (!orig || !selfObj || !view) return;
+            GuestX18Guard x18Guard;
+            GuestSceneCalls c;
+            void *arr = c.callObject(selfObj, "arrangedSubviews");
+            const unsigned long cnt = arr ? c.callCount(arr, "count") : 0;
+            if (index > cnt) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "[TUNE] clamp_stack_insert view=%{public}p index=%{public}lu -> %{public}lu",
+                    view, index, cnt);
+                index = cnt;
+            }
+            SyncCurrentGuestX18();
+            orig(selfObj, selObj, view, index);
+        };
+        installIfUnset(gNavGuard.origInsertArranged,
+            getMethod(svCls, calls.selector("insertArrangedSubview:atIndex:")),
+            reinterpret_cast<void *>(+insertHook));
+    }
+
+    if (void *lcCls = calls.getClass("NSLayoutConstraint")) {
+        gNavGuard.objGetClass.store(reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_object_getClass")), std::memory_order_release);
+        gNavGuard.msgSend0.store(reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_objc_msgSend")), std::memory_order_release);
+        gNavGuard.clsLayoutGuide.store(calls.getClass("UILayoutGuide"), std::memory_order_release);
+        gNavGuard.clsButtonBarBtn.store(calls.getClass("_UIButtonBarButton"), std::memory_order_release);
+        gNavGuard.clsButtonBarStack.store(calls.getClass("_UIButtonBarStackView"), std::memory_order_release);
+        gNavGuard.selFirstItem.store(calls.selector("firstItem"), std::memory_order_release);
+        gNavGuard.selSecondItem.store(calls.selector("secondItem"), std::memory_order_release);
+        gNavGuard.selOwningView.store(calls.selector("owningView"), std::memory_order_release);
+        gNavGuard.selSuperview.store(calls.selector("superview"), std::memory_order_release);
+        gNavGuard.selRespondsTo.store(calls.selector("respondsToSelector:"), std::memory_order_release);
+        gNavGuard.selObjAtIdx.store(calls.selector("objectAtIndex:"), std::memory_order_release);
+        gNavGuard.selCount.store(calls.selector("count"), std::memory_order_release);
+        gNavGuard.selAddObject.store(calls.selector("addObject:"), std::memory_order_release);
+        gNavGuard.clsMutArray.store(calls.getClass("NSMutableArray"), std::memory_order_release);
+        gNavGuard.selArray.store(calls.selector("array"), std::memory_order_release);
+
+        auto setActiveHook = +[](void *selfObj, void *selObj, bool active) {
+            using OrigFn = void (*)(void *, void *, bool);
+            auto orig = reinterpret_cast<OrigFn>(gNavGuard.origSetActive.load(std::memory_order_acquire));
+            if (!orig || !selfObj) return;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            if (active && IsOrphanBarOrGuideConstraint(selfObj)) return;
+            orig(selfObj, selObj, active);
+        };
+        installIfUnset(gNavGuard.origSetActive, getMethod(lcCls, calls.selector("setActive:")),
+            reinterpret_cast<void *>(+setActiveHook));
+
+        if (getClassMethod) {
+            auto activateAllHook = +[](void *selfObj, void *selObj, void *constraints) {
+                using OrigFn = void (*)(void *, void *, void *);
+                using MsgSend0Fn = void *(*)(void *, void *);
+                using CountFn = unsigned long (*)(void *, void *);
+                using AtIdxFn = void *(*)(void *, void *, unsigned long);
+                using AddFn = void (*)(void *, void *, void *);
+                auto orig = reinterpret_cast<OrigFn>(gNavGuard.origActivateAll.load(std::memory_order_acquire));
+                const auto msgSend0 = reinterpret_cast<MsgSend0Fn>(gNavGuard.msgSend0.load(std::memory_order_acquire));
+                if (!orig || !constraints) return;
+                if (!msgSend0) {
+                    SyncCurrentGuestX18();
+                    orig(selfObj, selObj, constraints);
+                    return;
+                }
+                GuestX18Guard x18Guard;
+                SyncCurrentGuestX18();
+                void *selCount = gNavGuard.selCount.load(std::memory_order_acquire);
+                void *selAtIdx = gNavGuard.selObjAtIdx.load(std::memory_order_acquire);
+                void *selAdd = gNavGuard.selAddObject.load(std::memory_order_acquire);
+                void *clsMutArr = gNavGuard.clsMutArray.load(std::memory_order_acquire);
+                void *selArr = gNavGuard.selArray.load(std::memory_order_acquire);
+                const unsigned long cnt = reinterpret_cast<CountFn>(msgSend0)(constraints, selCount);
+                bool needsFilter = false;
+                for (unsigned long i = 0; i < cnt; ++i) {
+                    void *item = reinterpret_cast<AtIdxFn>(msgSend0)(constraints, selAtIdx, i);
+                    if (IsOrphanBarOrGuideConstraint(item)) {
+                        needsFilter = true;
+                        break;
+                    }
+                }
+                if (!needsFilter) {
+                    orig(selfObj, selObj, constraints);
+                    return;
+                }
+                void *mutArr = (clsMutArr && selArr) ? msgSend0(clsMutArr, selArr) : nullptr;
+                if (!mutArr) return;
+                for (unsigned long i = 0; i < cnt; ++i) {
+                    void *item = reinterpret_cast<AtIdxFn>(msgSend0)(constraints, selAtIdx, i);
+                    if (item && !IsOrphanBarOrGuideConstraint(item)) {
+                        reinterpret_cast<AddFn>(msgSend0)(mutArr, selAdd, item);
+                    }
+                }
+                if (reinterpret_cast<CountFn>(msgSend0)(mutArr, selCount) > 0) {
+                    orig(selfObj, selObj, mutArr);
+                }
+            };
+            installIfUnset(gNavGuard.origActivateAll,
+                getClassMethod(lcCls, calls.selector("activateConstraints:")),
+                reinterpret_cast<void *>(+activateAllHook));
+        }
+    }
+}
+
+struct StandaloneFontGuardState {
+    std::atomic<uint64_t> sessionKey{0};
+    std::atomic<uint64_t> origBoldSystemFont{0};
+    std::atomic<uint64_t> origItalicSystemFont{0};
+    std::atomic<uint64_t> origMonoDigitSystemFont{0};
+    std::atomic<uint64_t> origSystemFontWeightWidth{0};
+    std::atomic<uint64_t> origOpticalSystemFont{0};
+    std::atomic<uint64_t> origLabelDefaultFont{0};
+    std::atomic<uint64_t> origFontWithSize{0};
+    std::atomic<uint64_t> origPrefDescWithTraits{0};
+    std::atomic<uint64_t> origPrefFontWithTraits{0};
+};
+static StandaloneFontGuardState gStandaloneFontGuard;
+static thread_local bool tInStandaloneFontFallback = false;
+
+static bool IsInvalidOrLastResortStandaloneFont(GuestSceneCalls &c, void *font)
+{
+    if (!font) return true;
+    void *nameObj = c.callObject(font, "fontName");
+    if (!nameObj) return false;
+    const char *name = reinterpret_cast<const char *>(c.callObject(nameObj, "UTF8String"));
+    if (!name || !name[0]) return false;
+    return std::strstr(name, "LastResort") != nullptr;
+}
+
+static void *ResolveStandaloneFallbackFont(GuestSceneCalls &c, double size, double weight, bool useWeight)
+{
+    if (!(size > 0.0) || size > 512.0) size = 17.0;
+    void *fontCls = c.getClass("UIFont");
+    if (!fontCls) return nullptr;
+    const bool prev = tInStandaloneFontFallback;
+    tInStandaloneFontFallback = true;
+    void *res = nullptr;
+    if (useWeight) {
+        if (void *imp = c.lookup(fontCls, "systemFontOfSize:weight:")) {
+            SyncCurrentGuestX18();
+            res = reinterpret_cast<void *(*)(void *, void *, double, double)>(imp)(
+                fontCls, c.selector("systemFontOfSize:weight:"), size, weight);
+        }
+    }
+    if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+        if (void *imp = c.lookup(fontCls, "systemFontOfSize:")) {
+            SyncCurrentGuestX18();
+            res = reinterpret_cast<void *(*)(void *, void *, double)>(imp)(
+                fontCls, c.selector("systemFontOfSize:"), size);
+        }
+    }
+    if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+        void *nsStrCls = c.getClass("NSString");
+        void *strImp = nsStrCls ? c.lookup(nsStrCls, "stringWithUTF8String:") : nullptr;
+        void *fwnImp = c.lookup(fontCls, "fontWithName:size:");
+        if (nsStrCls && strImp && fwnImp) {
+            static constexpr const char *kFallbackNames[] = {
+                "PingFangSC-Regular",
+                ".SFUI-Regular",
+                "HelveticaNeue",
+                "Helvetica",
+            };
+            for (const char *fname : kFallbackNames) {
+                SyncCurrentGuestX18();
+                void *nsName = reinterpret_cast<void *(*)(void *, void *, const char *)>(strImp)(
+                    nsStrCls, c.selector("stringWithUTF8String:"), fname);
+                if (!nsName) continue;
+                SyncCurrentGuestX18();
+                void *cand = reinterpret_cast<void *(*)(void *, void *, void *, double)>(fwnImp)(
+                    fontCls, c.selector("fontWithName:size:"), nsName, size);
+                if (cand && !IsInvalidOrLastResortStandaloneFont(c, cand)) {
+                    res = cand;
+                    break;
+                }
+            }
+        }
+    }
+    tInStandaloneFontFallback = prev;
+    return res;
+}
+
+static bool IsStandaloneTraitCollectionIncomplete(GuestSceneCalls &c, void *traits)
+{
+    if (!traits) return true;
+    using LongGetterFn = long (*)(void *, void *);
+    using DoubleGetterFn = double (*)(void *, void *);
+    if (void *imp = c.lookup(traits, "userInterfaceIdiom")) {
+        SyncCurrentGuestX18();
+        if (reinterpret_cast<LongGetterFn>(imp)(traits, c.selector("userInterfaceIdiom")) < 0) {
+            return true;
+        }
+    }
+    if (void *imp = c.lookup(traits, "userInterfaceStyle")) {
+        SyncCurrentGuestX18();
+        if (reinterpret_cast<LongGetterFn>(imp)(traits, c.selector("userInterfaceStyle")) <= 0) {
+            return true;
+        }
+    }
+    if (void *imp = c.lookup(traits, "displayScale")) {
+        SyncCurrentGuestX18();
+        if (reinterpret_cast<DoubleGetterFn>(imp)(traits, c.selector("displayScale")) <= 0.0) {
+            return true;
+        }
+    }
+    void *cat = c.callObject(traits, "preferredContentSizeCategory");
+    if (!cat) return true;
+    const char *catUtf8 = reinterpret_cast<const char *>(c.callObject(cat, "UTF8String"));
+    if (!catUtf8 || !catUtf8[0] || std::strstr(catUtf8, "Unspecified") != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+static void RegisterStandaloneSystemFontFiles(GuestSceneCalls &calls)
+{
+    using DlsymFn = void *(*)(void *, const char *);
+    using CtRegFn = bool (*)(void *, uint32_t, void **);
+    using GsRegFn = int (*)(void *);
+    const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsymFn) return;
+    void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    auto resolveSym = [&](const char *name) -> void * {
+        SyncCurrentGuestX18();
+        void *p = dlsymFn(rtldDefault, name);
+        return p ? reinterpret_cast<void *>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(p))) : nullptr;
+    };
+    const auto ctReg = reinterpret_cast<CtRegFn>(resolveSym("CTFontManagerRegisterFontsForURL"));
+    const auto gsReg = reinterpret_cast<GsRegFn>(resolveSym("GSFontRegisterURL"));
+    if (!ctReg && !gsReg) return;
+
+    void *nsStrCls = calls.getClass("NSString");
+    void *nsUrlCls = calls.getClass("NSURL");
+    void *strImp = nsStrCls ? calls.lookup(nsStrCls, "stringWithUTF8String:") : nullptr;
+    void *urlImp = nsUrlCls ? calls.lookup(nsUrlCls, "fileURLWithPath:") : nullptr;
+    if (!nsStrCls || !nsUrlCls || !strImp || !urlImp) return;
+
+    static constexpr const char *kFontPaths[] = {
+        "/System/Library/Fonts/CoreUI/SFUI.ttf",
+        "/System/Library/Fonts/CoreUI/SFUIRounded.ttf",
+        "/System/Library/Fonts/CoreUI/SFUIMono.ttf",
+        "/System/Library/Fonts/Core/SFUI.ttf",
+        "/System/Library/Fonts/Core/SFUIItalic.ttf",
+        "/System/Library/Fonts/Core/SFUIRounded.ttf",
+        "/System/Library/Fonts/Core/SFUIMono.ttf",
+        "/System/Library/Fonts/Core/SFUISoft.ttf",
+        "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+    };
+    uint32_t registeredCount = 0;
+    for (const char *path : kFontPaths) {
+        SyncCurrentGuestX18();
+        void *nsPath = reinterpret_cast<void *(*)(void *, void *, const char *)>(strImp)(
+            nsStrCls, calls.selector("stringWithUTF8String:"), path);
+        if (!nsPath) continue;
+        SyncCurrentGuestX18();
+        void *url = reinterpret_cast<void *(*)(void *, void *, void *)>(urlImp)(
+            nsUrlCls, calls.selector("fileURLWithPath:"), nsPath);
+        if (!url) continue;
+        bool ok = false;
+        if (ctReg) {
+            SyncCurrentGuestX18();
+            ok = ctReg(url, 1u /* kCTFontManagerScopeProcess */, nullptr);
+        }
+        if (!ok && gsReg) {
+            SyncCurrentGuestX18();
+            ok = (gsReg(url) == 0);
+        }
+        if (ok) ++registeredCount;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosFontGuard",
+        "[TUNE] standalone_font_register_extra count=%{public}u", registeredCount);
+}
+
+static void InstallStandaloneFontAndDynamicTypeGuards(GuestSceneCalls &calls)
+{
+    if (CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) || hm_vpm_simulator_active()) {
+        return;
+    }
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetClassMethodFn = void *(*)(void *, void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getClassMethod = reinterpret_cast<GetClassMethodFn>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getClassMethod || !setImp) return;
+
+    const uint64_t sessKey = CurrentSession().g_guestBegin ? CurrentSession().g_guestBegin : CurrentSession().logicalPid;
+    if (sessKey != 0 && gStandaloneFontGuard.sessionKey.exchange(sessKey, std::memory_order_acq_rel) != sessKey) {
+        gStandaloneFontGuard.origBoldSystemFont.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origItalicSystemFont.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origMonoDigitSystemFont.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origSystemFontWeightWidth.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origOpticalSystemFont.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origLabelDefaultFont.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origFontWithSize.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origPrefDescWithTraits.store(0, std::memory_order_release);
+        gStandaloneFontGuard.origPrefFontWithTraits.store(0, std::memory_order_release);
+        RegisterStandaloneSystemFontFiles(calls);
+    }
+
+    auto installIfUnset = [&](std::atomic<uint64_t> &slot, void *m, void *hookPtr) {
+        if (!m || !hookPtr || slot.load(std::memory_order_acquire)) return;
+        SyncCurrentGuestX18();
+        void *prev = setImp(m, hookPtr);
+        if (prev && prev != hookPtr) {
+            slot.store(reinterpret_cast<uint64_t>(prev), std::memory_order_release);
+        }
+    };
+
+    if (void *fontCls = calls.getClass("UIFont")) {
+        auto boldHook = +[](void *selfObj, void *selObj, double size) -> void * {
+            using OrigFn = void *(*)(void *, void *, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origBoldSystemFont.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size, 0.4, true);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origBoldSystemFont,
+            getClassMethod(fontCls, calls.selector("boldSystemFontOfSize:")),
+            reinterpret_cast<void *>(+boldHook));
+
+        auto italicHook = +[](void *selfObj, void *selObj, double size) -> void * {
+            using OrigFn = void *(*)(void *, void *, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origItalicSystemFont.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size, 0.0, false);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origItalicSystemFont,
+            getClassMethod(fontCls, calls.selector("italicSystemFontOfSize:")),
+            reinterpret_cast<void *>(+italicHook));
+
+        auto monoDigitHook = +[](void *selfObj, void *selObj, double size, double weight) -> void * {
+            using OrigFn = void *(*)(void *, void *, double, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origMonoDigitSystemFont.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size, weight);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size, weight, true);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origMonoDigitSystemFont,
+            getClassMethod(fontCls, calls.selector("monospacedDigitSystemFontOfSize:weight:")),
+            reinterpret_cast<void *>(+monoDigitHook));
+
+        auto weightWidthHook = +[](void *selfObj, void *selObj, double size, double weight, double width) -> void * {
+            using OrigFn = void *(*)(void *, void *, double, double, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origSystemFontWeightWidth.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size, weight, width);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size, weight, true);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origSystemFontWeightWidth,
+            getClassMethod(fontCls, calls.selector("systemFontOfSize:weight:width:")),
+            reinterpret_cast<void *>(+weightWidthHook));
+
+        auto opticalHook = +[](void *selfObj, void *selObj, double size) -> void * {
+            using OrigFn = void *(*)(void *, void *, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origOpticalSystemFont.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size, 0.0, false);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origOpticalSystemFont,
+            getClassMethod(fontCls, calls.selector("_opticalSystemFontOfSize:")),
+            reinterpret_cast<void *>(+opticalHook));
+
+        auto fontWithSizeHook = +[](void *selfObj, void *selObj, double size) -> void * {
+            using OrigFn = void *(*)(void *, void *, double);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origFontWithSize.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, size);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, size > 0.0 ? size : 17.0, 0.0, false);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origFontWithSize,
+            getMethod(fontCls, calls.selector("fontWithSize:")),
+            reinterpret_cast<void *>(+fontWithSizeHook));
+
+        auto prefFontHook = +[](void *selfObj, void *selObj, void *textStyle, void *traits) -> void * {
+            using OrigFn = void *(*)(void *, void *, void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origPrefFontWithTraits.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            void *safeTraits = traits;
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsStandaloneTraitCollectionIncomplete(c, traits)) {
+                    if (void *complete = BuildCompleteStandaloneTraitCollection(c, traits)) {
+                        safeTraits = complete;
+                    }
+                }
+            }
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, textStyle, safeTraits);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, 17.0, 0.0, false);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origPrefFontWithTraits,
+            getClassMethod(fontCls, calls.selector("preferredFontForTextStyle:compatibleWithTraitCollection:")),
+            reinterpret_cast<void *>(+prefFontHook));
+    }
+
+    if (void *labelCls = calls.getClass("UILabel")) {
+        auto labelDefHook = +[](void *selfObj, void *selObj) -> void * {
+            using OrigFn = void *(*)(void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origLabelDefaultFont.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj);
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsInvalidOrLastResortStandaloneFont(c, res)) {
+                    void *fb = ResolveStandaloneFallbackFont(c, 17.0, 0.0, false);
+                    if (fb) res = fb;
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origLabelDefaultFont,
+            getClassMethod(labelCls, calls.selector("defaultFont")),
+            reinterpret_cast<void *>(+labelDefHook));
+    }
+
+    if (void *descCls = calls.getClass("UIFontDescriptor")) {
+        auto prefDescHook = +[](void *selfObj, void *selObj, void *textStyle, void *traits) -> void * {
+            using OrigFn = void *(*)(void *, void *, void *, void *);
+            auto orig = reinterpret_cast<OrigFn>(gStandaloneFontGuard.origPrefDescWithTraits.load(std::memory_order_acquire));
+            if (!orig) return nullptr;
+            GuestX18Guard x18Guard;
+            void *safeTraits = traits;
+            if (!tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (IsStandaloneTraitCollectionIncomplete(c, traits)) {
+                    if (void *complete = BuildCompleteStandaloneTraitCollection(c, traits)) {
+                        safeTraits = complete;
+                    }
+                }
+            }
+            SyncCurrentGuestX18();
+            void *res = orig(selfObj, selObj, textStyle, safeTraits);
+            if (!res && !tInStandaloneFontFallback) {
+                GuestSceneCalls c;
+                if (void *fbFont = ResolveStandaloneFallbackFont(c, 17.0, 0.0, false)) {
+                    res = c.callObject(fbFont, "fontDescriptor");
+                }
+            }
+            return res;
+        };
+        installIfUnset(gStandaloneFontGuard.origPrefDescWithTraits,
+            getClassMethod(descCls, calls.selector("preferredFontDescriptorWithTextStyle:compatibleWithTraitCollection:")),
+            reinterpret_cast<void *>(+prefDescHook));
+    }
+}
+
 void InstallKeyboardNotifDiag(GuestSceneCalls &calls)
 {
     using GetMethodFn = void *(*)(void *, void *);
@@ -1167,7 +1964,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     !hm_vpm_simulator_active();
                 const bool scanKitsForApp = isUserApp || isStandalone;
                 const bool isThirdPartyApp =
-                    guestExe.find("/Bundle/Application/") != std::string::npos;
+                    isStandalone || guestExe.find("/Bundle/Application/") != std::string::npos;
                 const bool isWeatherWidgetOrDaemon = profile.has(hm::probe::kProfWeatherWidgetOrDaemon);
                 const uint32_t linkedKits = scanKitsForApp ? ScanLinkedKits() : kLinkedNone;
                 if (scanKitsForApp) {
@@ -1256,6 +2053,8 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                             guestExe.c_str());
                     }
                     if (isStandalone) {
+                        InstallStandaloneFontAndDynamicTypeGuards(ccCalls);
+                        InstallStandaloneNavAndKeyboardGuards(ccCalls);
                         InstallGuestEarlyRuntimeHooks();
                         if (!CurrentSession().standaloneSceneKitsLogged.exchange(true, std::memory_order_acq_rel)) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",

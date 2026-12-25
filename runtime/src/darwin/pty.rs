@@ -430,10 +430,18 @@ pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     // executable as a new in-process virtual process before falling back to
     // the interactive PTY shell path.
     if path_ptr != 0 {
-        let mut path_buf = [0u8; 512];
+        let mut path_buf = [0u8; 1024];
         if let Ok(total) = super::Process::copy_in_cstr(process, path_ptr, &mut path_buf) {
             if let Ok(path_str) = std::str::from_utf8(&path_buf[..total]) {
                 if let Some(vpid) = process.mach_hub.spawn_executable(path_str) {
+                    let cred = super::vpm_proc::VpmCred::standalone_sandbox();
+                    super::vpm_proc::register_process(
+                        vpid,
+                        process.pid,
+                        cred.euid,
+                        cred.egid,
+                        path_str,
+                    );
                     if pid_ptr != 0 {
                         if let Some(copy_out) = process.copy_out {
                             let raw = (vpid as i32).to_le_bytes();

@@ -187,6 +187,7 @@ void SyncGuestFirstResponderFocus(GuestSessionState &session, GuestSceneCalls &c
     }
 
     if (!session.guestTextTarget && responder) {
+        EnsureDummyInputView(session, calls, responder);
         calls.callObject(responder, "retain");
         session.guestTextTarget = responder;
         session.guestTextTargetFromFirstResponder = true;
@@ -206,6 +207,7 @@ void SyncGuestFirstResponderFocus(GuestSessionState &session, GuestSceneCalls &c
             "guest=%{public}llu textFocus=%{public}d class=%{public}s fromFR=%{public}d",
             (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown",
             int(session.guestTextTargetFromFirstResponder));
+        PostHostKeyboardNotification(session, calls, window, focused);
     }
 }
 
@@ -263,18 +265,10 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
         if (event.operation == 2 || event.operation == 3) {
             void *delegate = calls.callObject(target, "delegate");
             const auto notifyDidEndEditing = [&]() {
-                if (calls.lookup(target, "sendActionsForControlEvents:"))
-                    calls.callObjects(target, "sendActionsForControlEvents:",
-                        reinterpret_cast<void *>(1ULL << 18));
-                if (delegate && calls.lookup(delegate, "textFieldDidEndEditing:reason:")) {
-                    using EndWithReason = void (*)(void *, void *, void *, int64_t);
-                    reinterpret_cast<EndWithReason>(calls.lookup(delegate, "textFieldDidEndEditing:reason:"))(
-                        delegate, calls.selector("textFieldDidEndEditing:reason:"), target, 0);
-                } else if (delegate && calls.lookup(delegate, "textFieldDidEndEditing:")) {
-                    calls.callObjects(delegate, "textFieldDidEndEditing:", target);
-                }
+                NotifyTextTargetDidEndEditing(session, calls, target);
             };
             if (event.operation == 3) {
+                NotifySearchBarButtonIfApplicable(calls, target, /*isCancel=*/false);
                 if (delegate && calls.lookup(delegate, "textFieldShouldReturn:"))
                     calls.callObjects(delegate, "textFieldShouldReturn:", target);
                 // End editing before primary action so SwiftUI clears isUserEditing
@@ -301,6 +295,9 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
                     if (nl) calls.callObjects(target, "insertText:", nl);
                 }
             } else {
+                if (event.text == "cancel") {
+                    NotifySearchBarButtonIfApplicable(calls, target, /*isCancel=*/true);
+                }
                 notifyDidEndEditing();
             }
             if (calls.callCount(target, "isFirstResponder")) {
@@ -314,9 +311,12 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
             calls.callObject(target, "release");
             session.guestTextTarget = nullptr;
             session.guestTextTargetFromFirstResponder = false;
-            std::lock_guard<std::mutex> lock(session.guestTextMutex);
-            session.guestTextEvents.clear();
-            session.guestTextFocused.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(session.guestTextMutex);
+                session.guestTextEvents.clear();
+                session.guestTextFocused.store(false, std::memory_order_release);
+            }
+            PostHostKeyboardNotification(session, calls, window, false);
             break;
         }
         ApplyGuestTextEdit(session, calls, window, target, event);
@@ -477,6 +477,8 @@ void PrepareNavigationObservation(GuestSceneCalls &calls, void *window)
     InspectNavigationTransition(calls, calls.callObject(window, "rootViewController"));
 }
 
+void PumpStandaloneBackgroundTasks();
+
 namespace {
 
 bool HasPendingPhaseTransitionTouch(GuestSessionState &session)
@@ -488,6 +490,240 @@ bool HasPendingPhaseTransitionTouch(GuestSessionState &session)
 }
 
 void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls);
+
+struct PendingSceneIncomingUrl {
+    uint64_t handle = 0;
+    std::string url;
+    uint32_t retries = 0;
+};
+
+std::mutex gPendingSceneUrlsMutex;
+std::deque<PendingSceneIncomingUrl> gPendingSceneUrls;
+std::atomic<uint32_t> gPendingSceneUrlCount {0};
+
+bool IsUniversalLinkUrl(const std::string &url)
+{
+    if (url.size() < 8) return false;
+    auto eqPrefix = [&](const char *prefix, size_t len) -> bool {
+        if (url.size() < len) return false;
+        for (size_t i = 0; i < len; ++i) {
+            const char c = url[i];
+            const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lc != prefix[i]) return false;
+        }
+        return true;
+    };
+    return eqPrefix("https://", 8) || eqPrefix("http://", 7);
+}
+
+bool SceneObjectRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
+{
+    if (!obj || !selName) return false;
+    void *imp = calls.lookup(obj, "respondsToSelector:");
+    if (!imp) return false;
+    using RespondsFn = bool (*)(void *, void *, void *);
+    SyncCurrentGuestX18();
+    return reinterpret_cast<RespondsFn>(imp)(obj, calls.selector("respondsToSelector:"), calls.selector(selName));
+}
+
+bool DispatchSingleIncomingUrlToScene(GuestSessionState &session, GuestSceneCalls &calls, const std::string &urlStr)
+{
+    if (urlStr.empty()) return true;
+    void *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    void *uiAppCls = calls.getClass("UIApplication");
+    void *nsUrlCls = calls.getClass("NSURL");
+    void *nsStrCls = calls.getClass("NSString");
+    if (!window || !uiAppCls || !nsUrlCls || !nsStrCls) return false;
+    void *app = calls.callObject(uiAppCls, "sharedApplication");
+    if (!app) return false;
+
+    void *nsUrl = nullptr;
+    if (urlStr.rfind("file://", 0) == 0) {
+        std::string path = urlStr.substr(7);
+        void *nsPath = calls.callObjects(nsStrCls, "stringWithUTF8String:", const_cast<char *>(path.c_str()));
+        if (nsPath) nsUrl = calls.callObjects(nsUrlCls, "fileURLWithPath:", nsPath);
+    } else {
+        void *nsStr = calls.callObjects(nsStrCls, "stringWithUTF8String:", const_cast<char *>(urlStr.c_str()));
+        if (nsStr) nsUrl = calls.callObjects(nsUrlCls, "URLWithString:", nsStr);
+    }
+    if (!nsUrl) return true;
+
+    // Collect unique UIScene instances (preferring window.windowScene, plus UIApplication.connectedScenes).
+    std::vector<void *> scenes;
+    if (void *winScene = calls.callObject(window, "windowScene")) {
+        scenes.push_back(winScene);
+    }
+    if (void *connected = calls.lookup(app, "connectedScenes") ? calls.callObject(app, "connectedScenes") : nullptr) {
+        if (void *arr = calls.lookup(connected, "allObjects") ? calls.callObject(connected, "allObjects") : nullptr) {
+            const unsigned long count = std::min<unsigned long>(calls.callCount(arr, "count"), 16);
+            for (unsigned long i = 0; i < count; ++i) {
+                void *sc = calls.callObjects(arr, "objectAtIndex:", reinterpret_cast<void *>(i));
+                if (sc && std::find(scenes.begin(), scenes.end(), sc) == scenes.end()) {
+                    scenes.push_back(sc);
+                }
+            }
+        }
+    }
+
+    bool delivered = false;
+    const bool universalLink = IsUniversalLinkUrl(urlStr);
+
+    // 1. Universal Links (https:// / http://): dispatch NSUserActivityTypeBrowsingWeb via
+    //    UISceneDelegate scene:continueUserActivity: (and UIApplicationDelegate fallback).
+    if (universalLink) {
+        void *uaCls = calls.getClass("NSUserActivity");
+        void *actType = calls.callObjects(nsStrCls, "stringWithUTF8String:",
+            const_cast<char *>("NSUserActivityTypeBrowsingWeb"));
+        void *userActivity = nullptr;
+        if (uaCls && actType) {
+            void *allocUa = calls.callObject(uaCls, "alloc");
+            if (allocUa && calls.lookup(allocUa, "initWithActivityType:")) {
+                userActivity = calls.callObjects(allocUa, "initWithActivityType:", actType);
+            }
+        }
+        if (userActivity) {
+            if (calls.lookup(userActivity, "setWebpageURL:")) {
+                calls.callObjects(userActivity, "setWebpageURL:", nsUrl);
+            }
+            for (void *scene : scenes) {
+                void *sceneDel = calls.lookup(scene, "delegate") ? calls.callObject(scene, "delegate") : nullptr;
+                if (sceneDel && SceneObjectRespondsTo(calls, sceneDel, "scene:continueUserActivity:")) {
+                    calls.callObjects(sceneDel, "scene:continueUserActivity:", scene, userActivity);
+                    delivered = true;
+                }
+            }
+            if (!delivered) {
+                void *appDel = calls.callObject(app, "delegate");
+                if (appDel && SceneObjectRespondsTo(calls, appDel, "application:continueUserActivity:restorationHandler:")) {
+                    using ContinueFn = bool (*)(void *, void *, void *, void *, void *);
+                    if (void *imp = calls.lookup(appDel, "application:continueUserActivity:restorationHandler:")) {
+                        SyncCurrentGuestX18();
+                        reinterpret_cast<ContinueFn>(imp)(
+                            appDel,
+                            calls.selector("application:continueUserActivity:restorationHandler:"),
+                            app, userActivity, nullptr);
+                        delivered = true;
+                    }
+                }
+            }
+            calls.callObject(userActivity, "release");
+        }
+    }
+
+    // 2. Custom-scheme deep links (or Universal Link fallback when app only implements openURLContexts):
+    //    dispatch UISceneDelegate scene:openURLContexts: with UIOpenURLContext + UISceneOpenURLOptions.
+    if (!delivered) {
+        void *ctxCls = calls.getClass("UIOpenURLContext");
+        void *optsCls = calls.getClass("UISceneOpenURLOptions");
+        void *setCls = calls.getClass("NSSet");
+        if (ctxCls && setCls && !scenes.empty()) {
+            void *opts = nullptr;
+            if (optsCls) {
+                opts = calls.callObject(optsCls, "alloc");
+                if (opts) opts = calls.callObject(opts, "init");
+            }
+            void *ctx = calls.callObject(ctxCls, "alloc");
+            if (ctx && calls.lookup(ctx, "_initWithURL:options:")) {
+                ctx = calls.callObjects(ctx, "_initWithURL:options:", nsUrl, opts);
+            } else if (ctx && calls.lookup(ctx, "initWithURL:options:")) {
+                ctx = calls.callObjects(ctx, "initWithURL:options:", nsUrl, opts);
+            } else if (ctx) {
+                ctx = calls.callObject(ctx, "init");
+            }
+            if (opts) calls.callObject(opts, "release");
+            if (ctx) {
+                void *ctxSet = calls.callObjects(setCls, "setWithObject:", ctx);
+                if (ctxSet) {
+                    for (void *scene : scenes) {
+                        void *sceneDel = calls.lookup(scene, "delegate") ? calls.callObject(scene, "delegate") : nullptr;
+                        if (sceneDel && SceneObjectRespondsTo(calls, sceneDel, "scene:openURLContexts:")) {
+                            calls.callObjects(sceneDel, "scene:openURLContexts:", scene, ctxSet);
+                            delivered = true;
+                        }
+                    }
+                }
+                calls.callObject(ctx, "release");
+            }
+        }
+    }
+
+    // 3. Legacy UIApplicationDelegate openURL fallback if no UISceneDelegate handled it.
+    if (!delivered) {
+        void *appDel = calls.callObject(app, "delegate");
+        if (appDel) {
+            void *dictCls = calls.getClass("NSDictionary");
+            void *emptyDict = dictCls ? calls.callObject(dictCls, "dictionary") : nullptr;
+            if (SceneObjectRespondsTo(calls, appDel, "application:openURL:options:")) {
+                using OpenUrlOptsFn = bool (*)(void *, void *, void *, void *, void *);
+                if (void *imp = calls.lookup(appDel, "application:openURL:options:")) {
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<OpenUrlOptsFn>(imp)(
+                        appDel, calls.selector("application:openURL:options:"), app, nsUrl, emptyDict);
+                    delivered = true;
+                }
+            } else if (SceneObjectRespondsTo(calls, appDel, "application:openURL:sourceApplication:annotation:")) {
+                using OpenUrlOldFn = bool (*)(void *, void *, void *, void *, void *, void *);
+                if (void *imp = calls.lookup(appDel, "application:openURL:sourceApplication:annotation:")) {
+                    SyncCurrentGuestX18();
+                    reinterpret_cast<OpenUrlOldFn>(imp)(
+                        appDel, calls.selector("application:openURL:sourceApplication:annotation:"),
+                        app, nsUrl, nullptr, nullptr);
+                    delivered = true;
+                }
+            }
+        }
+    }
+
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "DispatchSceneIncomingUrl universal=%{public}d scenes=%{public}zu delivered=%{public}d url=%{public}s",
+        int(universalLink), scenes.size(), int(delivered), urlStr.c_str());
+    return delivered;
+}
+
+bool DispatchSceneIncomingUrls(GuestSessionState &session, GuestSceneCalls &calls)
+{
+    if (gPendingSceneUrlCount.load(std::memory_order_acquire) == 0) return false;
+    if (session.fullSimulatorProcess.load(std::memory_order_acquire)) return false;
+    const uint64_t myHandle = session.logicalPid;
+    std::vector<PendingSceneIncomingUrl> batch;
+    {
+        std::lock_guard<std::mutex> lock(gPendingSceneUrlsMutex);
+        for (auto it = gPendingSceneUrls.begin(); it != gPendingSceneUrls.end(); ) {
+            if (myHandle == 0 || it->handle == 0 || it->handle == myHandle) {
+                batch.push_back(std::move(*it));
+                it = gPendingSceneUrls.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        gPendingSceneUrlCount.store(static_cast<uint32_t>(gPendingSceneUrls.size()),
+            std::memory_order_release);
+    }
+    if (batch.empty()) return false;
+    bool anyDelivered = false;
+    std::vector<PendingSceneIncomingUrl> retry;
+    for (auto &item : batch) {
+        if (DispatchSingleIncomingUrlToScene(session, calls, item.url)) {
+            anyDelivered = true;
+        } else if (item.retries < 60) {
+            item.retries += 1;
+            retry.push_back(std::move(item));
+        }
+    }
+    if (!retry.empty()) {
+        std::lock_guard<std::mutex> lock(gPendingSceneUrlsMutex);
+        for (auto &item : retry) {
+            gPendingSceneUrls.push_back(std::move(item));
+        }
+        gPendingSceneUrlCount.store(static_cast<uint32_t>(gPendingSceneUrls.size()),
+            std::memory_order_release);
+    }
+    if (anyDelivered) {
+        session.sceneNeedsFrame.store(true, std::memory_order_release);
+        if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
+    return anyDelivered;
+}
 
 template <unsigned Phase>
 void ObserveUpdatePhase(void *, void *, void *, void *)
@@ -530,6 +766,8 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             kits::PumpAudioUnits();
             kits::DispatchDocumentPickerEvents(calls);
             kits::DispatchShareEvents(calls);
+            DispatchSceneIncomingUrls(session, calls);
+            PumpStandaloneBackgroundTasks();
             TickGuestDisplayLinks(session, calls);
         }
         if (HasPendingGuestTouch()) {
@@ -572,6 +810,14 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         session.scenePainting = true;
         const bool painted = GuestSceneCalls{}.RefreshEstablishedWindow();
         session.scenePainting = false;
+        if (painted && !session.fullSimulatorProcess.load(std::memory_order_acquire)) {
+            timespec endTs {};
+            if (clock_gettime(CLOCK_MONOTONIC, &endTs) == 0) {
+                session.lastPaintEndNs.store(
+                    uint64_t(endTs.tv_sec) * 1000000000ULL + endTs.tv_nsec,
+                    std::memory_order_relaxed);
+            }
+        }
         session.sceneUpdatePaintedAfterInput |= painted;
         if (remaining == 32 || remaining == 0) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
@@ -1389,8 +1635,12 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
             session->stopRequested.load(std::memory_order_acquire) || inspectingUiSnapshot ||
             session->sceneEventDispatching || session->scenePainting ||
             !session->renderer->layerTarget.frames.load(std::memory_order_acquire)) return;
-    if (activity == beforeSources && !session->guestTapCompleted.load(std::memory_order_acquire)) return;
     if (activity == beforeSources) {
+        const bool isStandalone = !session->fullSimulatorProcess.load(std::memory_order_acquire);
+        const bool tapReady = isStandalone
+            ? session->guestTapCompleted.exchange(false, std::memory_order_acq_rel)
+            : session->guestTapCompleted.load(std::memory_order_acquire);
+        if (!tapReady) return;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
             "Post-input beforeSources guest=%{public}llu", (unsigned long long)session->logicalPid);
     }
@@ -1431,7 +1681,17 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     const bool driverAdvanced = driverPosts != session->sceneLastDriverPost;
     session->sceneLastDriverPost = driverPosts;
     const bool scheduleActive = hm_frame_schedule_remaining(session->frameSchedule) > 0;
-    const bool activityAdvanced = timerAdvanced || (driverAdvanced && scheduleActive) || (runloopWake &&
+    const bool standalone = !session->fullSimulatorProcess.load(std::memory_order_acquire);
+    bool timerDue = timerAdvanced;
+    if (standalone && timerAdvanced && !scheduleActive) {
+        timespec nowTs {};
+        if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+            const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+            const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
+            timerDue = (lastNs == 0) || (nowNs > lastNs && (nowNs - lastNs) >= 33000000ULL);
+        }
+    }
+    const bool activityAdvanced = timerDue || (driverAdvanced && scheduleActive) || (runloopWake &&
         session->sceneRunloopWakeCountdown > 0);
     // Experiment: the gate admits about one callback in ten. Removing it answers
     // whether the remaining callbacks are being refused while the guest actually
@@ -1455,11 +1715,31 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
         session->sceneNeedsFrame.store(false, std::memory_order_release);
         return;
     }
+    if (!session->fullSimulatorProcess.load(std::memory_order_acquire) &&
+            !session->sceneNeedsFrame.load(std::memory_order_acquire)) {
+        timespec nowTs {};
+        if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+            const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+            const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
+            const uint64_t minIntervalNs = scheduleActive ? 8000000ULL : 16000000ULL;
+            if (lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < minIntervalNs) {
+                return;
+            }
+        }
+    }
     session->sceneNeedsFrame.store(false, std::memory_order_release);
     session->scenePainting = true;
     if (!GuestSceneCalls{}.RefreshEstablishedWindow())
         session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
     session->scenePainting = false;
+    if (!session->fullSimulatorProcess.load(std::memory_order_acquire)) {
+        timespec endTs {};
+        if (clock_gettime(CLOCK_MONOTONIC, &endTs) == 0) {
+            session->lastPaintEndNs.store(
+                uint64_t(endTs.tv_sec) * 1000000000ULL + endTs.tv_nsec,
+                std::memory_order_relaxed);
+        }
+    }
 }
 
 void SceneEventReceived(void *, void *message, int64_t size, void *info)
@@ -1486,6 +1766,9 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
         auto *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
         if (window) {
             ReapplyGuestSafeArea(calls, calls.callObject(window, "rootViewController"));
+            if (session->guestTextFocused.load(std::memory_order_acquire)) {
+                PostHostKeyboardNotification(*session, calls, window, true);
+            }
             session->sceneNeedsFrame.store(true, std::memory_order_release);
             hm_frame_schedule_request(session->frameSchedule);
         } else {
@@ -1530,11 +1813,16 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     const bool deliveredHttp = kits::DispatchUrlSessionEvents(calls);
     const bool deliveredFoundation = kits::DispatchFoundationEvents(calls);
     kits::PumpAudioUnits();
-    const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredHttp || deliveredFoundation || deliveredTouch;
+    kits::DispatchDocumentPickerEvents(calls);
+    kits::DispatchShareEvents(calls);
+    const bool deliveredIncomingUrl = DispatchSceneIncomingUrls(*session, calls);
+    PumpStandaloneBackgroundTasks();
+    const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredHttp || deliveredFoundation || deliveredIncomingUrl || deliveredTouch;
     if (!guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
         if (!session->sceneActivatedPosted &&
             session->surface && session->surface->visible &&
-            session->renderer->layerTarget.frames.load(std::memory_order_acquire) > 0) {
+            (session->renderer->layerTarget.frames.load(std::memory_order_acquire) > 0 ||
+             session->scenePaints.load(std::memory_order_relaxed) > 0)) {
             auto *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
             if (window) {
                 session->sceneActivatedPosted = true;
@@ -1717,7 +2005,10 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     // A display-driver wake with no touch pending is a refresh tick: let the
     // timer callbacks that just became due (and any label invalidation they
     // caused) reach the screen. Same guarded path a touch uses.
-    if (!delivered && !HasPendingGuestTouch() && !guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
+    const bool standalonePaintAfterTouch =
+        !session->fullSimulatorProcess.load(std::memory_order_acquire) && delivered;
+    if ((!delivered || standalonePaintAfterTouch) && !HasPendingGuestTouch() && !guestWorker &&
+        !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
         bool visible = false;
         {
             std::lock_guard<std::mutex> lock(session->surface->mutex);
@@ -1738,10 +2029,25 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
         if (visible && hasFrameOutput) {
             const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
             const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
+            const bool standalone = !session->fullSimulatorProcess.load(std::memory_order_acquire);
+            bool timerShouldPaint = timerAdvanced;
             if (timerAdvanced) {
                 session->sceneLastTimerDelivery = deliveries;
-                session->sceneNeedsFrame.store(true, std::memory_order_release);
-                hm_frame_schedule_arm_settle(session->frameSchedule);
+                if (!standalone) {
+                    session->sceneNeedsFrame.store(true, std::memory_order_release);
+                    hm_frame_schedule_arm_settle(session->frameSchedule);
+                } else {
+                    hm_frame_schedule_arm_settle(session->frameSchedule);
+                    timespec nowTs {};
+                    if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+                        const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+                        const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
+                        timerShouldPaint = (lastNs == 0) || (nowNs > lastNs && (nowNs - lastNs) >= 33000000ULL);
+                    }
+                    if (timerShouldPaint) {
+                        session->sceneNeedsFrame.store(true, std::memory_order_release);
+                    }
+                }
             }
             static thread_local uint32_t idleTicks = 0;
             const bool scheduleActive = hm_frame_schedule_remaining(session->frameSchedule) > 0;
@@ -1753,17 +2059,21 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
             if (periodicAsyncCheck) {
                 idleTicks = 0;
                 hm_frame_schedule_request(session->frameSchedule);
-            } else if (scheduleActive || needsFrame || timerAdvanced) {
+            } else if (scheduleActive || needsFrame || timerShouldPaint) {
                 idleTicks = 0;
             }
-            if (timerAdvanced || scheduleActive || needsFrame || bootWarmup || periodicAsyncCheck) {
+            if (timerShouldPaint || scheduleActive || needsFrame || bootWarmup || periodicAsyncCheck) {
                 bool recentlyPaintedByUpdateLink = false;
-                if (!needsFrame && !bootWarmup && session->sceneUpdatePhaseHits[2] > 0) {
+                const bool isStandaloneMode = !session->fullSimulatorProcess.load(std::memory_order_acquire);
+                if (!needsFrame && !bootWarmup && (isStandaloneMode || session->sceneUpdatePhaseHits[2] > 0)) {
                     timespec nowTs {};
                     if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
                         const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
                         const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
-                        recentlyPaintedByUpdateLink = lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < 10000000ULL;
+                        const uint64_t minIntervalNs = isStandaloneMode
+                            ? (scheduleActive ? 8000000ULL : 16000000ULL)
+                            : 10000000ULL;
+                        recentlyPaintedByUpdateLink = lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < minIntervalNs;
                     }
                 }
                 if (!recentlyPaintedByUpdateLink) {
@@ -1782,6 +2092,14 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                         session->scenePainting = true;
                         if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
                         session->scenePainting = false;
+                        if (isStandaloneMode) {
+                            timespec endTs {};
+                            if (clock_gettime(CLOCK_MONOTONIC, &endTs) == 0) {
+                                session->lastPaintEndNs.store(
+                                    uint64_t(endTs.tv_sec) * 1000000000ULL + endTs.tv_nsec,
+                                    std::memory_order_relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -2147,4 +2465,28 @@ void InstallGuestSceneEventSource()
 #endif
 }
 } // namespace hm::probe
+
+extern "C" bool hm_scene_post_incoming_url(uint64_t handle, const char *url)
+{
+    if (!url || !url[0]) return false;
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::gPendingSceneUrlsMutex);
+        if (hm::probe::gPendingSceneUrls.size() >= 32) {
+            hm::probe::gPendingSceneUrls.pop_front();
+        }
+        hm::probe::PendingSceneIncomingUrl item;
+        item.handle = handle;
+        item.url = url;
+        hm::probe::gPendingSceneUrls.push_back(std::move(item));
+        hm::probe::gPendingSceneUrlCount.store(
+            static_cast<uint32_t>(hm::probe::gPendingSceneUrls.size()),
+            std::memory_order_release);
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "hm_scene_post_incoming_url queued handle=%{public}llu url=%{public}s",
+        static_cast<unsigned long long>(handle), url);
+    return true;
+}
+#else
+extern "C" bool hm_scene_post_incoming_url(uint64_t, const char *) { return false; }
 #endif

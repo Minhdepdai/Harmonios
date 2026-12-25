@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <dlfcn.h>
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <thread>
 #include <time.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -95,27 +97,45 @@ HmRenderSurfaceResult SubmitCpuLocked(hm::graphics::GuestSurfaceState &surface,
     HmFrameSource source)
 {
     if (!pixels || !width || !height || stride < width * 4) return {false, "invalid-frame"};
+    static std::atomic<uint32_t> s_cpuFailLogs {0};
+    auto logCpuFail = [&](const char *reason, int errOrRc) {
+        const uint32_t n = s_cpuFailLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "SubmitCpuLocked failed: %{public}s rc/errno=%{public}d %{public}ux%{public}u stride=%{public}u",
+                reason, errOrRc, width, height, stride);
+        }
+    };
     OHNativeWindow *win = WindowOf(surface);
     if (!win) return {false, "surface-not-attached"};
     if (width != surface.width || height != surface.height) {
-        if (OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
-                static_cast<int32_t>(width), static_cast<int32_t>(height)) == 0) {
+        const int optRc = OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+            static_cast<int32_t>(width), static_cast<int32_t>(height));
+        if (optRc == 0) {
             surface.clearMappedBuffers();
             surface.width = width;
             surface.height = height;
         } else {
+            logCpuFail("set-buffer-geometry", optRc);
             return {false, "frame-geometry-mismatch"};
         }
     }
     OHNativeWindowBuffer *buffer = nullptr;
     int fence = -1;
-    if (OH_NativeWindow_NativeWindowRequestBuffer(win, &buffer, &fence) != 0 || !buffer) {
+    const int reqRc = OH_NativeWindow_NativeWindowRequestBuffer(win, &buffer, &fence);
+    if (reqRc != 0 || !buffer) {
+        logCpuFail("request-buffer", reqRc);
         return {false, "native-window-request-failed"};
     }
-    if (fence >= 0) close(fence);
+    if (fence >= 0) {
+        struct pollfd pfd {fence, POLLIN, 0};
+        (void)poll(&pfd, 1, 100);
+        close(fence);
+    }
     BufferHandle *handle = OH_NativeWindow_GetBufferHandleFromNative(buffer);
     if (!handle || handle->stride <= 0 || handle->size <= 0 ||
         static_cast<uint32_t>(handle->stride) < width * 4) {
+        logCpuFail("invalid-buffer-handle", handle ? handle->stride : -1);
         (void)OH_NativeWindow_NativeWindowAbortBuffer(win, buffer);
         return {false, "native-window-invalid-buffer"};
     }
@@ -134,13 +154,16 @@ HmRenderSurfaceResult SubmitCpuLocked(hm::graphics::GuestSurfaceState &surface,
         }
     }
     if (!copied) {
+        logCpuFail(mapped ? "copy-bgra-frame" : "mmap-native-buffer", mapped ? 0 : errno);
         if (mappedTemp) munmap(mapped, dstSize);
         (void)OH_NativeWindow_NativeWindowAbortBuffer(win, buffer);
         return {false, "native-window-copy-failed"};
     }
     if (mappedTemp) munmap(mapped, dstSize);
     Region region {nullptr, 0};
-    if (OH_NativeWindow_NativeWindowFlushBuffer(win, buffer, -1, region) != 0) {
+    const int flushRc = OH_NativeWindow_NativeWindowFlushBuffer(win, buffer, -1, region);
+    if (flushRc != 0) {
+        logCpuFail("flush-buffer", flushRc);
         (void)OH_NativeWindow_NativeWindowAbortBuffer(win, buffer);
         return {false, "native-window-flush-failed"};
     }
@@ -176,39 +199,52 @@ void DestroySwapchainLocked(hm::graphics::GuestSurfaceState &surface) {
 extern "C" bool hm_gpu_iosurface_get_extent(uint32_t surface_id, uint32_t *out_width, uint32_t *out_height);
 
 uint64_t EnsureSwapchainLocked(hm::graphics::GuestSurfaceState &surface,
-    uint64_t device, uint64_t queue, uint32_t width, uint32_t height)
+    void *winPtr, uint64_t device, uint64_t queue, uint32_t width, uint32_t height)
 {
-    if (!surface.window || !surface.visible || surface.swapchainFailed) return 0;
+    if (!winPtr || surface.swapchainFailed.load(std::memory_order_acquire)) return 0;
     if (surface.swapchainHandle &&
-        surface.swapchainWindow == surface.window.get() &&
+        surface.swapchainWindow == winPtr &&
         surface.swapchainWidth == width &&
         surface.swapchainHeight == height) {
         return surface.swapchainHandle;
     }
     DestroySwapchainLocked(surface);
     if (!hm_metal_objc_swapchain_supported(device)) {
-        surface.swapchainFailed = true;
+        surface.swapchainFailed.store(true, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+            "VK_KHR_swapchain unsupported on device=%{public}llu %{public}ux%{public}u; using readback/CPU fallback",
+            static_cast<unsigned long long>(device), width, height);
         return 0;
     }
-    CleanHostWindowCache(surface.window.get());
-    surface.clearMappedBuffers();
+    CleanHostWindowCache(winPtr);
 #if defined(__OHOS__)
-    if (OHNativeWindow *win = WindowOf(surface)) {
-        (void)OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+    if (auto *win = static_cast<OHNativeWindow *>(winPtr)) {
+        const int optRc = OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
             static_cast<int32_t>(width), static_cast<int32_t>(height));
+        if (optRc != 0) {
+            static std::atomic<uint32_t> s_geomWarnLogs {0};
+            if (s_geomWarnLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                    "SET_BUFFER_GEOMETRY(%{public}ux%{public}u) failed rc=%{public}d before swapchain create",
+                    width, height, optRc);
+            }
+        }
     }
 #endif
     char info[256] {};
     const uint64_t sc = hm_metal_objc_swapchain_create(
-        device, queue, surface.window.get(), width, height, info, sizeof(info));
+        device, queue, winPtr, width, height, info, sizeof(info));
     if (!sc) {
-        surface.swapchainFailed = true;
+        surface.swapchainFailed.store(true, std::memory_order_release);
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosRender",
-            "Vulkan swapchain creation failed: %{public}s", hm_metal_objc_last_error());
+            "Vulkan swapchain creation failed (%{public}ux%{public}u dev=%{public}llu q=%{public}llu): %{public}s",
+            width, height, static_cast<unsigned long long>(device),
+            static_cast<unsigned long long>(queue),
+            hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "");
         return 0;
     }
     surface.swapchainHandle = sc;
-    surface.swapchainWindow = surface.window.get();
+    surface.swapchainWindow = winPtr;
     surface.swapchainWidth = width;
     surface.swapchainHeight = height;
     surface.destroySwapchain = &hm_metal_objc_swapchain_destroy;
@@ -295,15 +331,21 @@ HmRenderSurfaceResult hm_harmony_surface_attach_native_window(void *native_windo
     if (surface.window.get() == native_window && surface.width == width && surface.height == height) {
         return {true, "surface-attached"};
     }
-    DestroySwapchainLocked(surface);
+    surface.surfaceGen.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+        DestroySwapchainLocked(surface);
+    }
     surface.clearMappedBuffers();
-    surface.swapchainFailed = false;
+    surface.swapchainFailed.store(false, std::memory_order_release);
     if (!RetainHostWindow(native_window)) {
         return {false, "native-window-retain-failed"};
     }
     surface.window.reset(native_window, &hm_harmony_surface_release_native_window);
     surface.width = width;
     surface.height = height;
+    hm::probe::CurrentSession().guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+    hm::probe::CurrentSession().guestSurfaceGeometryChanged.store(true, std::memory_order_release);
 #if defined(__OHOS__)
     auto *win = static_cast<OHNativeWindow *>(native_window);
     (void)OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
@@ -348,20 +390,32 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
 void hm_harmony_surface_detach() {
     auto &surface = Surface();
     std::lock_guard<std::mutex> lock(surface.mutex);
-    DestroySwapchainLocked(surface);
+    surface.surfaceGen.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+        DestroySwapchainLocked(surface);
+    }
     surface.clearMappedBuffers();
     surface.window.reset();
     surface.width = 0;
     surface.height = 0;
     surface.visible = false;
-    surface.swapchainFailed = false;
+    surface.swapchainFailed.store(false, std::memory_order_release);
 }
 
 HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible) {
     auto &surface = Surface();
     std::lock_guard<std::mutex> lock(surface.mutex);
+    const bool wasVisible = surface.visible;
     surface.visible = visible;
-    if (!visible) DestroySwapchainLocked(surface);
+    if (!visible) {
+        surface.surfaceGen.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+        DestroySwapchainLocked(surface);
+    } else if (!wasVisible) {
+        surface.swapchainFailed.store(false, std::memory_order_release);
+        hm::probe::CurrentSession().guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+    }
     return {true, visible ? "surface-visible" : "surface-hidden"};
 }
 
@@ -440,18 +494,75 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
     if (!device || !queue || !texture) return false;
     auto &surface = Surface();
     uint32_t w = width, h = height;
+    std::shared_ptr<void> winRef;
+    uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(surface.mutex);
-        if (!surface.window || !surface.visible || surface.swapchainFailed) return false;
+        if (!surface.window || !surface.visible ||
+                surface.swapchainFailed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        winRef = surface.window;
+        gen = surface.surfaceGen.load(std::memory_order_acquire);
         if (surface.width) w = surface.width;
         if (surface.height) h = surface.height;
+        if (!surface.mappedBuffers.empty()) surface.clearMappedBuffers();
     }
+    static std::atomic<uint32_t> s_vkTexFailLogs {0};
+    static std::atomic<uint32_t> s_consecutiveVkTexErr {0};
+    auto logVkTexFail = [&](const char *why, int32_t failRc) {
+        const uint32_t n = s_vkTexFailLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "Swapchain present_vk_texture fallback: %{public}s rc=%{public}d %{public}ux%{public}u tex=%{public}llu err=%{public}s",
+                why, failRc, w, h, static_cast<unsigned long long>(texture),
+                hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "");
+        }
+    };
     std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
-    const uint64_t sc = EnsureSwapchainLocked(surface, device, queue, w, h);
-    if (!sc) return false;
-    const int32_t rc = hm_metal_objc_swapchain_present(sc, queue, texture);
-    if (rc == 2) DestroySwapchainLocked(surface); // OUT_OF_DATE only
-    return rc >= 0;
+    if (surface.surfaceGen.load(std::memory_order_acquire) != gen) return false;
+    uint64_t sc = EnsureSwapchainLocked(surface, winRef.get(), device, queue, w, h);
+    if (!sc) {
+        logVkTexFail("ensure-swapchain-failed", 0);
+        return false;
+    }
+    int32_t rc = hm_metal_objc_swapchain_present(sc, queue, texture);
+    if (rc == 2) {
+        // Explicit VK_ERROR_OUT_OF_DATE_KHR: recreate swapchain and retry once immediately
+        // so resize/rotation does not drop a frame or trigger a slow CPU fallback.
+        DestroySwapchainLocked(surface);
+        if (surface.surfaceGen.load(std::memory_order_acquire) == gen) {
+            sc = EnsureSwapchainLocked(surface, winRef.get(), device, queue, w, h);
+            if (sc) {
+                rc = hm_metal_objc_swapchain_present(sc, queue, texture);
+                if (rc == 2 || rc < 0) {
+                    logVkTexFail("out-of-date-retry-failed", rc);
+                    DestroySwapchainLocked(surface);
+                    rc = -1;
+                }
+            } else {
+                logVkTexFail("out-of-date-recreate-failed", rc);
+                rc = -1;
+            }
+        } else {
+            logVkTexFail("out-of-date-surface-gen-changed", rc);
+            rc = -1;
+        }
+    } else if (rc < 0) {
+        logVkTexFail("swapchain-present-err", rc);
+        // If the swapchain worker is permanently poisoned (e.g. fence wait timeout),
+        // tear it down after 3 consecutive errors so the next frame can recreate cleanly.
+        if (s_consecutiveVkTexErr.fetch_add(1, std::memory_order_relaxed) + 1 >= 3) {
+            s_consecutiveVkTexErr.store(0, std::memory_order_relaxed);
+            DestroySwapchainLocked(surface);
+        }
+    }
+    if (rc == 0 || rc == 1) {
+        s_consecutiveVkTexErr.store(0, std::memory_order_relaxed);
+        hm::probe::CurrentSession().appleFramePresented.store(true, std::memory_order_release);
+        hm_frame_diagnostics_record_gpu_present(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, w, h, w * 4, 80);
+    }
+    return rc == 0 || rc == 1;
 }
 
 bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t base_surface_id,
@@ -461,12 +572,17 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
     auto &surface = Surface();
     uint32_t w = 0, h = 0;
     uint64_t dev = 0, q = 0;
+    std::shared_ptr<void> winRef;
+    uint64_t gen = 0;
+    uint32_t swW = 0, swH = 0;
+    int32_t lastRc = 0;
     static std::atomic<uint32_t> s_gpuFailLogs {0};
     auto logFail = [&](const char *why) {
-        if (s_gpuFailLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const uint32_t n = s_gpuFailLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8 || (n % 120) == 0) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
-                "GPU present fallback: %{public}s sid=%{public}u w=%{public}u h=%{public}u err=%{public}s",
-                why, base_surface_id, w, h,
+                "GPU present fallback: %{public}s rc=%{public}d sid=%{public}u w=%{public}u h=%{public}u sw=%{public}ux%{public}u err=%{public}s",
+                why, lastRc, base_surface_id, w, h, swW, swH,
                 hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "");
         }
     };
@@ -476,15 +592,18 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
             logFail("surface-not-ready");
             return false;
         }
-        if (surface.swapchainFailed) {
+        if (surface.swapchainFailed.load(std::memory_order_acquire)) {
             logFail("swapchain-failed");
             return false;
         }
+        winRef = surface.window;
+        gen = surface.surfaceGen.load(std::memory_order_acquire);
         w = surface.width;
         h = surface.height;
         dev = surface.sharedDeviceHandle;
         q = surface.sharedQueueHandle;
         if (surface.overlayCount > 0) direct_scanout = false;
+        if (!surface.mappedBuffers.empty()) surface.clearMappedBuffers();
     }
     if (!dev) {
         dev = hm_metal_objc_get_shared_device();
@@ -499,7 +618,8 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         return false;
     }
 
-    uint32_t swW = w, swH = h;
+    swW = w;
+    swH = h;
     uint32_t srcW = 0, srcH = 0;
     const bool hasSrcExtent = hm_gpu_iosurface_get_extent(base_surface_id, &srcW, &srcH) &&
         srcW > 0 && srcH > 0;
@@ -519,20 +639,51 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
         swH = w;
     }
     std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
-    const uint64_t sc = EnsureSwapchainLocked(surface, dev, q, swW, swH);
+    if (surface.surfaceGen.load(std::memory_order_acquire) != gen) return false;
+    uint64_t sc = EnsureSwapchainLocked(surface, winRef.get(), dev, q, swW, swH);
     if (!sc) {
         logFail("ensure-swapchain-failed");
         return false;
     }
 
-    const int32_t rc = hm_metal_objc_swapchain_present_iosurface(
+    int32_t rc = hm_metal_objc_swapchain_present_iosurface(
         sc, q, base_surface_id, overlay_surface_ids, overlay_count, direct_scanout);
+    lastRc = rc;
     if (rc == 2) {
         // Only recreate swapchain on explicit VK_ERROR_OUT_OF_DATE_KHR; never on transient -1!
         DestroySwapchainLocked(surface);
+        if (surface.surfaceGen.load(std::memory_order_acquire) == gen) {
+            sc = EnsureSwapchainLocked(surface, winRef.get(), dev, q, swW, swH);
+            if (sc) {
+                rc = hm_metal_objc_swapchain_present_iosurface(
+                    sc, q, base_surface_id, overlay_surface_ids, overlay_count, direct_scanout);
+                lastRc = rc;
+                if (rc == 2 || rc < 0) {
+                    logFail("out-of-date-retry-failed");
+                    if (rc == 2) DestroySwapchainLocked(surface);
+                    rc = -1;
+                }
+            } else {
+                logFail("out-of-date-recreate-failed");
+                rc = -1;
+            }
+        } else {
+            logFail("out-of-date-surface-gen-changed");
+            rc = -1;
+        }
+    } else if (rc < 0) {
+        logFail("present-iosurface-err");
     }
-    if (rc < 0) logFail("present-iosurface-err");
-    return rc >= 0;
+    return rc == 0 || rc == 1;
+}
+
+static void ReleaseSwapchainForCpuLocked(hm::graphics::GuestSurfaceState &surface) {
+    std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+    if (surface.swapchainHandle != 0) {
+        DestroySwapchainLocked(surface);
+        CleanHostWindowCache(surface.window.get());
+        surface.clearMappedBuffers();
+    }
 }
 
 HmRenderSurfaceResult hm_harmony_surface_present_bgra(const uint8_t *pixels,
@@ -542,6 +693,7 @@ HmRenderSurfaceResult hm_harmony_surface_present_bgra(const uint8_t *pixels,
     std::lock_guard<std::mutex> lock(surface.mutex);
     if (!surface.window) return {false, "surface-not-attached"};
     if (!surface.visible) return {true, "surface-hidden"};
+    ReleaseSwapchainForCpuLocked(surface);
     return SubmitCpuLocked(surface, pixels, size, width, height, stride,
         HM_FRAME_SOURCE_APPLE_TRANSACTION);
 }
@@ -553,6 +705,7 @@ HmRenderSurfaceResult hm_harmony_surface_present_layer_snapshot(const uint8_t *p
     std::lock_guard<std::mutex> lock(surface.mutex);
     if (!surface.window) return {false, "surface-not-attached"};
     if (!surface.visible) return {true, "surface-hidden"};
+    ReleaseSwapchainForCpuLocked(surface);
     return SubmitCpuLocked(surface, pixels, size, width, height, stride,
         HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
 }
@@ -565,6 +718,7 @@ HmRenderSurfaceResult hm_harmony_surface_present_owned_layer_snapshot(
     std::lock_guard<std::mutex> lock(surface.mutex);
     if (!surface.window) return {false, "surface-not-attached"};
     if (!surface.visible) return {true, "surface-hidden"};
+    ReleaseSwapchainForCpuLocked(surface);
     return SubmitCpuLocked(surface, pixels.data(), pixels.size(), width, height, width * 4,
         HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
 }
@@ -646,25 +800,42 @@ bool hm_harmony_vsync_start(uint32_t target_hz, HmVsyncTickCallback cb, void *us
                     (void)drv.setRangeFn(vs, &range);
                 }
                 if (drv.dvSyncFn) (void)drv.dvSyncFn(vs, true);
-                if (drv.requestFn(vs, &OnOhosNativeVsyncFrame, &drv) == 0) {
+                const int reqRc = drv.requestFn(vs, &OnOhosNativeVsyncFrame, &drv);
+                if (reqRc == 0) {
                     drv.hwBacked.store(true, std::memory_order_release);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
                         "OH_NativeVSync 120Hz hardware driver started targetHz=%{public}u", clampedHz);
                     return true;
                 }
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                    "OH_NativeVSync_RequestFrame failed rc=%{public}d; falling back to software %{public}uHz timer",
+                    reqRc, clampedHz);
                 if (drv.destroyFn) drv.destroyFn(vs);
                 drv.vsyncHandle = nullptr;
+            } else {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                    "OH_NativeVSync_Create failed; falling back to software %{public}uHz timer", clampedHz);
             }
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "OH_NativeVSync symbols missing; falling back to software %{public}uHz timer", clampedHz);
         }
+    } else {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+            "libnative_vsync.so unavailable; falling back to software %{public}uHz timer", clampedHz);
     }
 #endif
 
     drv.hwBacked.store(false, std::memory_order_release);
     drv.fallbackThread = std::thread([&drv]() {
+        auto nextTick = std::chrono::steady_clock::now();
         while (drv.running.load(std::memory_order_acquire)) {
             const uint32_t hz = drv.targetHz.load(std::memory_order_acquire);
             const uint64_t period = 1000000000ULL / std::max<uint32_t>(hz, 30u);
-            std::this_thread::sleep_for(std::chrono::nanoseconds(period));
+            nextTick += std::chrono::nanoseconds(period);
+            const auto now = std::chrono::steady_clock::now();
+            if (nextTick < now) nextTick = now + std::chrono::nanoseconds(period);
+            std::this_thread::sleep_until(nextTick);
             if (!drv.running.load(std::memory_order_acquire)) break;
             const uint64_t tsNs = MonotonicClockNs();
             const uint64_t seq = drv.tickCount.fetch_add(1, std::memory_order_acq_rel) + 1;

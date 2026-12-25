@@ -1,3 +1,4 @@
+use super::launchservices_daemon::LaunchServicesDaemonService;
 use super::system_service::SystemService;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ pub struct BootstrapNamespace {
     ports: Mutex<HashMap<ServiceName, u32>>,
     services: Mutex<HashMap<ServiceName, Arc<dyn SystemService>>>,
     prefix_services: Mutex<Vec<(&'static str, Arc<dyn SystemService>)>>,
+    launchservices: Mutex<Option<Arc<LaunchServicesDaemonService>>>,
 }
 
 impl Default for BootstrapNamespace {
@@ -35,7 +37,22 @@ impl BootstrapNamespace {
             ports: Mutex::new(HashMap::new()),
             services: Mutex::new(HashMap::new()),
             prefix_services: Mutex::new(Vec::new()),
+            launchservices: Mutex::new(None),
         }
+    }
+
+    pub fn set_launchservices(&self, lsd: Arc<LaunchServicesDaemonService>) {
+        *self
+            .launchservices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(lsd);
+    }
+
+    pub fn launchservices(&self) -> Option<Arc<LaunchServicesDaemonService>> {
+        self.launchservices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn register_service(&self, service: Arc<dyn SystemService>) {
@@ -138,6 +155,22 @@ impl BootstrapNamespace {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|&p| p == port)
+    }
+
+    pub fn service_name_for_port(&self, port: u32) -> Option<String> {
+        if port == 0 {
+            return None;
+        }
+        self.ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|(name, &p)| (p == port).then(|| name.0.clone()))
+    }
+
+    pub fn service_for_port(&self, port: u32) -> Option<Arc<dyn SystemService>> {
+        let name = self.service_name_for_port(port)?;
+        self.get_service_by_name(&name)
     }
 
     pub fn all_services(&self) -> Vec<Arc<dyn SystemService>> {

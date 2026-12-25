@@ -12,13 +12,17 @@ const PROC_INFO_CALL_DIRTYCONTROL: u64 = 8;
 const PROC_INFO_CALL_PIDRUSAGE: u64 = 9;
 const PROC_INFO_CALL_UDATA_INFO: u64 = 14;
 const PROC_INFO_CALL_SET_DYLD_IMAGES: u64 = 15;
+const PROC_PIDLISTFDS: u64 = 1;
 const PROC_PIDPATHINFO_LEGACY: u64 = 2;
 const PROC_PIDTBSDINFO: u64 = 3;
 const PROC_PIDTASKINFO: u64 = 4;
+const PROC_PIDLISTTHREADS: u64 = 6;
+const PROC_PIDREGIONINFO: u64 = 7;
 const PROC_PIDPATHINFO: u64 = 11;
 const PROC_PIDT_SHORTBSDINFO: u64 = 13;
 const PROC_PIDUNIQIDENTIFIERINFO: u64 = 17;
 const PROC_PIDT_BSDINFOWITHUNIQID: u64 = 18;
+const PROC_PIDWORKQUEUEINFO: u64 = 19;
 const PROC_PIDCOALITIONINFO: u64 = 20;
 const PROC_PIDEXITREASONINFO: u64 = 24;
 const PROC_PIDEXITREASONBASICINFO: u64 = 25;
@@ -30,6 +34,12 @@ const PROC_PIDT_SHORTBSDINFO_SIZE: usize = 64;
 const PROC_PIDTASKINFO_SIZE: usize = 96;
 const PROC_PIDUNIQIDENTIFIERINFO_SIZE: usize = 56;
 const PROC_PIDT_BSDINFOWITHUNIQID_SIZE: usize = 192;
+const PROC_FDINFO_SIZE: usize = 8;
+const PROC_REGIONINFO_SIZE: usize = 96;
+const PROC_WORKQUEUEINFO_SIZE: usize = 16;
+const PROX_FDTYPE_VNODE: u32 = 1;
+const PROX_FDTYPE_SOCKET: u32 = 2;
+const PROX_FDTYPE_KQUEUE: u32 = 5;
 const PLATFORM_IOS: u32 = 2;
 const ESRCH: u32 = 3;
 const ENOMEM: u32 = 12;
@@ -166,6 +176,195 @@ fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
     write_struct_raw(process.pid, process.parent_pid, process.thread_id as u32)
 }
 
+fn query_listfds(
+    process: &Process,
+    target_pid: u32,
+    buffer: u64,
+    size: u64,
+) -> Option<(u32, u64)> {
+    let mut fds: Vec<(i32, u32)> = vec![
+        (0, PROX_FDTYPE_VNODE),
+        (1, PROX_FDTYPE_VNODE),
+        (2, PROX_FDTYPE_VNODE),
+    ];
+    if target_pid == process.pid {
+        for fd in 3..1024u32 {
+            if process.files.host(fd).is_some() {
+                let kind = match process.files.kind(fd) {
+                    Some(crate::vfs::DescriptorKind::Socket) => PROX_FDTYPE_SOCKET,
+                    _ => PROX_FDTYPE_VNODE,
+                };
+                fds.push((fd as i32, kind));
+            }
+        }
+        for kq_fd in 0x4f51_0000u32..0x4f51_0008u32 {
+            if process.ordinary_kqueue.contains(kq_fd) {
+                fds.push((kq_fd as i32, PROX_FDTYPE_KQUEUE));
+            }
+        }
+    }
+    if buffer == 0 {
+        return Some((0, (fds.len() * PROC_FDINFO_SIZE) as u64));
+    }
+    let Some(copy_out) = process.copy_out else {
+        return Some((EFAULT, 0));
+    };
+    let max_entries = (size as usize) / PROC_FDINFO_SIZE;
+    let write_count = fds.len().min(max_entries);
+    let mut out = Vec::with_capacity(write_count * PROC_FDINFO_SIZE);
+    for &(fd, fdtype) in fds.iter().take(write_count) {
+        out.extend_from_slice(&fd.to_le_bytes());
+        out.extend_from_slice(&fdtype.to_le_bytes());
+    }
+    if !out.is_empty()
+        && unsafe { copy_out(process.host_context, buffer, out.as_ptr(), out.len()) } != 0
+    {
+        return Some((EFAULT, 0));
+    }
+    Some((0, (write_count * PROC_FDINFO_SIZE) as u64))
+}
+
+fn query_listthreads(
+    process: &Process,
+    target_pid: u32,
+    buffer: u64,
+    size: u64,
+) -> Option<(u32, u64)> {
+    let tids = if target_pid == process.pid {
+        process.thread_objects.live_thread_ids(process.thread_id)
+    } else {
+        vec![u64::from(target_pid)]
+    };
+    if buffer == 0 {
+        return Some((0, (tids.len() * 8) as u64));
+    }
+    let Some(copy_out) = process.copy_out else {
+        return Some((EFAULT, 0));
+    };
+    let max_entries = (size as usize) / 8;
+    let write_count = tids.len().min(max_entries);
+    let mut out = Vec::with_capacity(write_count * 8);
+    for &tid in tids.iter().take(write_count) {
+        out.extend_from_slice(&tid.to_le_bytes());
+    }
+    if !out.is_empty()
+        && unsafe { copy_out(process.host_context, buffer, out.as_ptr(), out.len()) } != 0
+    {
+        return Some((EFAULT, 0));
+    }
+    Some((0, (write_count * 8) as u64))
+}
+
+fn find_region_at(process: &Process, query_addr: u64) -> Option<(u64, u64, u32, u32)> {
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        let mut parsed_any = false;
+        for line in maps.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(range) = cols.next() else { continue };
+            let Some(perms) = cols.next() else { continue };
+            let Some((s_hex, e_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (
+                u64::from_str_radix(s_hex, 16),
+                u64::from_str_radix(e_hex, 16),
+            ) else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            parsed_any = true;
+            if end > query_addr {
+                let mut prot = 0u32;
+                if perms.contains('r') {
+                    prot |= 1;
+                }
+                if perms.contains('w') {
+                    prot |= 2;
+                }
+                if perms.contains('x') {
+                    prot |= 4;
+                }
+                let share_mode = if perms.contains('s') { 2u32 } else { 4u32 };
+                return Some((start, end - start, prot, share_mode));
+            }
+        }
+        if parsed_any {
+            return None;
+        }
+    }
+    // Fallback for non-Linux / unit tests: expose guest stack region so region scans terminate.
+    let stack_start = process.stack_top.saturating_sub(process.stack_size);
+    if process.stack_size > 0 && query_addr < process.stack_top {
+        return Some((stack_start, process.stack_size, 3, 4));
+    }
+    None
+}
+
+fn query_regioninfo(
+    process: &Process,
+    query_addr: u64,
+    buffer: u64,
+    size: u64,
+) -> Option<(u32, u64)> {
+    if buffer == 0 || size < PROC_REGIONINFO_SIZE as u64 {
+        return Some((ENOMEM, 0));
+    }
+    let Some(copy_out) = process.copy_out else {
+        return Some((EFAULT, 0));
+    };
+    let Some((start, len, prot, share_mode)) = find_region_at(process, query_addr) else {
+        return Some((EINVAL, 0));
+    };
+    let mut b = [0u8; PROC_REGIONINFO_SIZE];
+    let pages = (len / 16384).min(u64::from(u32::MAX)) as u32;
+    b[0..4].copy_from_slice(&prot.to_le_bytes()); // pri_protection
+    b[4..8].copy_from_slice(&7u32.to_le_bytes()); // pri_max_protection
+    b[8..12].copy_from_slice(&1u32.to_le_bytes()); // pri_inheritance (VM_INHERIT_COPY)
+    b[36..40].copy_from_slice(&pages.to_le_bytes()); // pri_pages_resident
+    b[52..56].copy_from_slice(&1u32.to_le_bytes()); // pri_ref_count
+    b[60..64].copy_from_slice(&share_mode.to_le_bytes()); // pri_share_mode
+    b[80..88].copy_from_slice(&start.to_le_bytes()); // pri_address
+    b[88..96].copy_from_slice(&len.to_le_bytes()); // pri_size
+    let err = unsafe { copy_out(process.host_context, buffer, b.as_ptr(), b.len()) };
+    Some(if err == 0 {
+        (0, PROC_REGIONINFO_SIZE as u64)
+    } else {
+        (EFAULT, 0)
+    })
+}
+
+fn query_workqueueinfo(
+    process: &Process,
+    target_pid: u32,
+    buffer: u64,
+    size: u64,
+) -> Option<(u32, u64)> {
+    if buffer == 0 || size < PROC_WORKQUEUEINFO_SIZE as u64 {
+        return Some((ENOMEM, 0));
+    }
+    let Some(copy_out) = process.copy_out else {
+        return Some((EFAULT, 0));
+    };
+    let nthreads = if target_pid == process.pid {
+        process.thread_objects.live_count().max(1) as u32
+    } else {
+        1u32
+    };
+    let mut b = [0u8; PROC_WORKQUEUEINFO_SIZE];
+    b[0..4].copy_from_slice(&nthreads.to_le_bytes()); // pwq_nthreads
+    b[4..8].copy_from_slice(&1u32.to_le_bytes()); // pwq_runthreads
+    b[8..12].copy_from_slice(&0u32.to_le_bytes()); // pwq_blockedthreads
+    b[12..16].copy_from_slice(&0u32.to_le_bytes()); // pwq_state
+    let err = unsafe { copy_out(process.host_context, buffer, b.as_ptr(), b.len()) };
+    Some(if err == 0 {
+        (0, PROC_WORKQUEUEINFO_SIZE as u64)
+    } else {
+        (EFAULT, 0)
+    })
+}
+
 pub(super) fn query_extended_id(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> {
     // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize)
     let flags = frame.arguments[3] as u32;
@@ -258,6 +457,13 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
     let vpm_entry = vpm_proc::snapshot_pid(target_pid);
     if target_pid != process.pid && vpm_entry.is_none() {
         return Some((ESRCH, 0));
+    }
+    match flavor {
+        PROC_PIDLISTFDS => return query_listfds(process, target_pid, buffer, size),
+        PROC_PIDLISTTHREADS => return query_listthreads(process, target_pid, buffer, size),
+        PROC_PIDREGIONINFO => return query_regioninfo(process, frame.arguments[3], buffer, size),
+        PROC_PIDWORKQUEUEINFO => return query_workqueueinfo(process, target_pid, buffer, size),
+        _ => {}
     }
     let Some(copy_out) = process.copy_out else {
         return Some((EFAULT, 0));

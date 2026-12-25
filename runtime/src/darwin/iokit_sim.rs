@@ -1560,7 +1560,10 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         ],
         id: 0x1_0000_0104,
         planes: PLANE_IO_SERVICE,
-        props: OsValue::dict(vec![("IOClass", OsValue::str("IOSurfaceRoot"))]),
+        props: OsValue::dict(vec![
+            ("IOClass", OsValue::str("IOSurfaceRoot")),
+            ("name", OsValue::data(b"IOCoreSurfaceRoot\0".to_vec())),
+        ]),
         parent: Some(1),
         children: Vec::new(),
     };

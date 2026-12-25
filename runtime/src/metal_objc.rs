@@ -605,6 +605,30 @@ const SHADER_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8; // 40 bytes
 static VULKAN_CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn log_metal_diag(msg: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        extern "C" {
+            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+        }
+        if let Ok(cs) = std::ffi::CString::new(msg) {
+            unsafe {
+                hm_hw_log_str(cs.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
+#[inline]
+fn should_log_metal_err(counter: &std::sync::atomic::AtomicU32) -> bool {
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    n < 8 || n % 120 == 0
+}
+
 /// Vulkan physical device identity used to validate persisted `VkPipelineCache` blobs.
 /// Any mismatch (e.g. after a HarmonyOS / Maleoon driver update) causes safe discard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,6 +710,26 @@ pub fn resolve_vulkan_cache_dir() -> Option<PathBuf> {
             return Some(p.join("harmonios-vk"));
         }
     }
+    let fallback_root = crate::iosurface::shared_fd_dir();
+    if !fallback_root.is_empty() {
+        let dir = PathBuf::from(fallback_root).join("harmonios-vk");
+        static LOGGED_CACHE_FALLBACK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_CACHE_FALLBACK.swap(true, Ordering::Relaxed) {
+            log_metal_diag(&format!(
+                "[VULKAN] cache dir fallback -> {}",
+                dir.display()
+            ));
+        }
+        return Some(dir);
+    }
+    static LOGGED_NO_CACHE_DIR: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED_NO_CACHE_DIR.swap(true, Ordering::Relaxed) {
+        log_metal_diag(
+            "[VULKAN] no persistent cache dir (HM_VULKAN_CACHE_DIR/XDG_CACHE_HOME/shared_fd_dir unset); disk cache disabled",
+        );
+    }
     None
 }
 
@@ -693,20 +737,39 @@ type CacheWriteTx = std::sync::mpsc::SyncSender<(PathBuf, Vec<u8>)>;
 
 fn enqueue_async_atomic_write(dest: PathBuf, bytes: Vec<u8>) {
     static WRITER_TX: OnceLock<Option<CacheWriteTx>> = OnceLock::new();
+    static WRITE_ERR_LOGS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
     let tx = WRITER_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(32);
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("hm-vk-cache-io".to_owned())
             .spawn(move || {
                 while let Ok((path, data)) = rx.recv() {
-                    let _ = atomic_write_file(&path, &data);
+                    if let Err(e) = atomic_write_file(&path, &data) {
+                        if WRITE_ERR_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+                            log_metal_diag(&format!(
+                                "[VULKAN] cache write failed ({}): {e}",
+                                path.display()
+                            ));
+                        }
+                    }
                 }
-            })
-            .ok()
-            .map(|_| tx)
+            }) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                log_metal_diag(&format!(
+                    "[VULKAN] failed to spawn hm-vk-cache-io writer thread: {e}"
+                ));
+                None
+            }
+        }
     });
     if let Some(sender) = tx {
-        let _ = sender.try_send((dest, bytes));
+        if let Err(e) = sender.try_send((dest, bytes)) {
+            if WRITE_ERR_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+                log_metal_diag(&format!("[VULKAN] cache write enqueue skipped: {e}"));
+            }
+        }
     }
 }
 
@@ -806,6 +869,15 @@ pub fn load_validated_vk_pipeline_cache(
     match decode_pipeline_cache_blob(identity, &raw) {
         Some(payload) => Some(payload),
         None => {
+            static STALE_PC_LOGS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if STALE_PC_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+                log_metal_diag(&format!(
+                    "[VULKAN] discarding stale/corrupt pipeline cache {} (bytes={})",
+                    path.display(),
+                    raw.len()
+                ));
+            }
             let _ = std::fs::remove_file(&path);
             None
         }
@@ -885,25 +957,39 @@ fn load_shader_disk_cache_by_key(
 ) -> Option<Vec<u8>> {
     let path = shader_disk_cache_path_from_key(cache_dir, kind, key);
     let raw = std::fs::read(&path).ok()?;
-    if raw.len() < SHADER_DISK_CACHE_HEADER_LEN {
+    let discard = |reason: &str| {
+        static STALE_SHADER_LOGS: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if STALE_SHADER_LOGS.fetch_add(1, Ordering::Relaxed) < 4 {
+            log_metal_diag(&format!(
+                "[VULKAN] discarding shader disk cache {} ({reason})",
+                path.display()
+            ));
+        }
         let _ = std::fs::remove_file(&path);
+    };
+    if raw.len() < SHADER_DISK_CACHE_HEADER_LEN {
+        discard("truncated header");
         return None;
     }
     if raw[0..8] != kind.magic() {
-        let _ = std::fs::remove_file(&path);
+        discard("magic mismatch");
         return None;
     }
     let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
     let stored_src_len = u64::from_le_bytes(raw[16..24].try_into().ok()?) as usize;
     let payload_len = u64::from_le_bytes(raw[24..32].try_into().ok()?) as usize;
     let stored_hash = u64::from_le_bytes(raw[32..40].try_into().ok()?);
-    let payload = raw.get(SHADER_DISK_CACHE_HEADER_LEN..)?;
+    let Some(payload) = raw.get(SHADER_DISK_CACHE_HEADER_LEN..) else {
+        discard("missing payload");
+        return None;
+    };
     if version != SHADER_DISK_CACHE_VERSION
         || stored_src_len != source_len
         || payload.len() != payload_len
         || fnv1a_64(payload) != stored_hash
     {
-        let _ = std::fs::remove_file(&path);
+        discard("version/length/checksum mismatch");
         return None;
     }
     Some(payload.to_vec())
@@ -1111,8 +1197,13 @@ fn pixel_format_block_height(pf: PixelFormat) -> usize {
     }
 }
 
+static HAS_ANY_GLASS_IOSURFACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_handle: u64) {
-    if tex_handle != 0 {
+    if tex_handle != 0
+        && HAS_ANY_GLASS_IOSURFACE.load(std::sync::atomic::Ordering::Acquire)
+    {
         if let Some(&gid) = iosurface_glass_ids()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1126,15 +1217,9 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
     if texture.storage_mode() == StorageMode::Private {
         return;
     }
-    if let Some(gpu) = crate::iosurface::table().lookup_gpu_image(surface_id) {
-        if gpu.last_write_generation > 0 {
-            return;
-        }
-    }
-    let seed = crate::iosurface::table().surface_seed(surface_id);
-    if seed <= 1 {
+    let Some(seed) = crate::iosurface::table().check_cpu_sync_seed(surface_id) else {
         return;
-    }
+    };
     {
         let seeds = iosurface_cpu_seeds()
             .lock()
@@ -1174,6 +1259,7 @@ fn maybe_sync_cpu_iosurface_to_texture(surface_id: u32, texture: &Texture, tex_h
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(surface_id, detected_glass);
+        HAS_ANY_GLASS_IOSURFACE.store(true, std::sync::atomic::Ordering::Release);
         if tex_handle != 0 {
             crate::gpu::bridge::hm_gpu_texture_set_glass_id(tex_handle, detected_glass);
         }
@@ -1229,6 +1315,15 @@ pub(crate) fn sync_gpu_iosurface_to_cpu(
     if need == 0 || need > alloc_size {
         return false;
     }
+    static READBACK_ERR_LOGS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    let log_rb_err = |step: &str| {
+        if should_log_metal_err(&READBACK_ERR_LOGS) {
+            log_metal_diag(&format!(
+                "[METAL] sync_gpu_iosurface_to_cpu failed ({step}) sid={surface_id} {width}x{height} bpr={bytes_per_row} need={need}"
+            ));
+        }
+    };
     let Some(texture) = lookup_iosurface_texture(surface_id) else {
         return false;
     };
@@ -1237,53 +1332,65 @@ pub(crate) fn sync_gpu_iosurface_to_cpu(
         q.clone()
     };
     let Some(queue) = queue else {
+        log_rb_err("no shared queue");
         return false;
     };
     let copy_w = (width as u64).min(texture.width());
     let copy_h = (height as u64).min(texture.height());
     if copy_w == 0 || copy_h == 0 {
+        log_rb_err("zero copy extent");
         return false;
     }
     let device = texture.device();
     let Ok(options) = ResourceOptions::from_raw(0) else {
+        log_rb_err("ResourceOptions::from_raw(0)");
         return false;
     };
     let Ok(staging) = device.new_buffer(need as u64, options) else {
+        log_rb_err("staging new_buffer");
         return false;
     };
     let Ok(cmd) = queue.command_buffer() else {
+        log_rb_err("command_buffer");
         return false;
     };
     let Ok(mut blit) = cmd.blit_command_encoder() else {
+        log_rb_err("blit_command_encoder");
         return false;
     };
-    if blit
-        .copy_from_texture_to_buffer(
-            &texture,
-            0,
-            0,
-            Origin::new(0, 0, 0),
-            Size::new(copy_w, copy_h, 1),
-            &staging,
-            0,
-            bytes_per_row as u64,
-            need as u64,
-            BlitOption::None,
-        )
-        .is_err()
-    {
+    if let Err(e) = blit.copy_from_texture_to_buffer(
+        &texture,
+        0,
+        0,
+        Origin::new(0, 0, 0),
+        Size::new(copy_w, copy_h, 1),
+        &staging,
+        0,
+        bytes_per_row as u64,
+        need as u64,
+        BlitOption::None,
+    ) {
+        log_rb_err(&format!("copy_from_texture_to_buffer: {e}"));
         return false;
     }
-    if blit.end_encoding().is_err() || cmd.commit().is_err() {
+    if let Err(e) = blit.end_encoding() {
+        log_rb_err(&format!("blit end_encoding: {e}"));
+        return false;
+    }
+    if let Err(e) = cmd.commit() {
+        log_rb_err(&format!("cmd commit: {e}"));
         return false;
     }
     if cmd.wait_until_completed_for(Duration::from_secs(3)).is_err() {
+        log_rb_err("wait_until_completed timeout(3s)");
         return false;
     }
     if cmd.status() != CommandBufferStatus::Completed {
+        log_rb_err(&format!("status={:?}", cmd.status()));
         return false;
     }
     let Some(contents) = staging.contents() else {
+        log_rb_err("staging.contents() is None");
         return false;
     };
     unsafe {
@@ -1329,8 +1436,20 @@ fn init_shared_pipeline_cache_for_device(device: &Device) {
         .and_then(|dir| load_validated_vk_pipeline_cache(&dir, &identity))
         .unwrap_or_default();
     let create_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
-    if let Ok(cache) = unsafe { handles.device.create_pipeline_cache(&create_info, None) } {
-        *slot = Some(SharedPipelineCacheState { cache, identity });
+    match unsafe { handles.device.create_pipeline_cache(&create_info, None) } {
+        Ok(cache) => {
+            *slot = Some(SharedPipelineCacheState { cache, identity });
+        }
+        Err(e) => {
+            static LOGGED_PC_CREATE_ERR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_PC_CREATE_ERR.swap(true, Ordering::Relaxed) {
+                log_metal_diag(&format!(
+                    "[VULKAN] vkCreatePipelineCache failed ({e:?}) vendor={:#06x} dev={:#06x}; running without VkPipelineCache",
+                    identity.vendor_id, identity.device_id
+                ));
+            }
+        }
     }
 }
 
@@ -1523,7 +1642,16 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     }
     if let Some(cache_dir) = resolve_vulkan_cache_dir() {
         let m2v_dir = cache_dir.join("metal2vulkan");
-        let _ = std::fs::create_dir_all(&m2v_dir);
+        if let Err(e) = std::fs::create_dir_all(&m2v_dir) {
+            static LOGGED_M2V_DIR_ERR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_M2V_DIR_ERR.swap(true, Ordering::Relaxed) {
+                log_metal_diag(&format!(
+                    "[VULKAN] create_dir_all({}) failed: {e}",
+                    m2v_dir.display()
+                ));
+            }
+        }
         options.shader_cache = ShaderCacheOptions::in_directory(m2v_dir);
     }
     // Trusted iOS system/app compositor: disable untrusted-guest in-shader
@@ -1541,6 +1669,11 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     options.policy.isolation = metal2vulkan::device::GuestIsolation::Off;
     options.policy.containment = metal2vulkan::device::ContainmentPolicy::UnsafeOff;
     options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::AtCall;
+    // Skip per-command-buffer vkCmdWriteTimestamp queries (which drain TBDR
+    // pipelines on Maleoon 910/920C) unless explicitly requested for profiling.
+    let enable_gpu_timestamps = std::env::var_os("HM_VULKAN_GPU_TIMESTAMPS")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    options.gpu_times_from_host = !enable_gpu_timestamps;
     let wait_ms = std::env::var("HM_VULKAN_PIPELINE_WAIT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -1719,9 +1852,23 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         let pf = PixelFormat::try_from(raw_fmt).unwrap_or(PixelFormat::BGRA8Unorm);
 
         // Fast path: reuse the existing shared VkImage-backed Texture if already registered.
+        // If a caller requests a different compatible pixel format (e.g. BGRA8UnormSRGB view
+        // over a BGRA8Unorm IOSurface), create a zero-copy VkImageView so hardware sRGB
+        // encoding/decoding is preserved without copying or breaking AFBC.
+        fn reuse_or_view_iosurface_texture(existing: &Texture, pf: PixelFormat) -> Texture {
+            if existing.pixel_format() == pf {
+                existing.clone()
+            } else {
+                existing
+                    .new_texture_view(pf)
+                    .unwrap_or_else(|_| existing.clone())
+            }
+        }
+
         if let Some(existing) = lookup_iosurface_texture(surface_id) {
             if existing.width() == width && existing.height() == height {
-                let h = owned_handle(existing.clone());
+                let tex = reuse_or_view_iosurface_texture(&existing, pf);
+                let h = owned_handle(tex);
                 maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
                 return Ok(h);
             }
@@ -1773,7 +1920,10 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             .filter(|t| t.width() == width && t.height() == height)
             .cloned()
         {
-            return Ok(owned_handle(existing));
+            let tex = reuse_or_view_iosurface_texture(&existing, pf);
+            let h = owned_handle(tex);
+            maybe_sync_cpu_iosurface_to_texture(surface_id, &existing, h);
+            return Ok(h);
         }
         let texture = dev.new_texture(&descriptor).map_err(|e| e.to_string())?;
         let raw_vk_image = unsafe { texture.vk_image() }
@@ -1789,7 +1939,11 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                 .filter(|t| t.width() == width && t.height() == height)
                 .cloned()
             {
-                return Ok(owned_handle(winner));
+                let tex = reuse_or_view_iosurface_texture(&winner, pf);
+                let h = owned_handle(tex);
+                drop(map);
+                maybe_sync_cpu_iosurface_to_texture(surface_id, &winner, h);
+                return Ok(h);
             }
             let old = map.insert(surface_id, texture.clone());
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
@@ -1805,8 +1959,17 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
 
         let vk_format = match pf {
             PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,
+            PixelFormat::BGRA8UnormSRGB => vk::Format::B8G8R8A8_SRGB.as_raw() as u32,
             PixelFormat::RGBA8Unorm => vk::Format::R8G8B8A8_UNORM.as_raw() as u32,
+            PixelFormat::RGBA8UnormSRGB => vk::Format::R8G8B8A8_SRGB.as_raw() as u32,
             PixelFormat::RGBA16Float => vk::Format::R16G16B16A16_SFLOAT.as_raw() as u32,
+            PixelFormat::RGBA32Float => vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32,
+            PixelFormat::RGB10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32.as_raw() as u32,
+            PixelFormat::BGR10A2Unorm => vk::Format::A2R10G10B10_UNORM_PACK32.as_raw() as u32,
+            PixelFormat::R8Unorm => vk::Format::R8_UNORM.as_raw() as u32,
+            PixelFormat::RG8Unorm => vk::Format::R8G8_UNORM.as_raw() as u32,
+            PixelFormat::R16Float => vk::Format::R16_SFLOAT.as_raw() as u32,
+            PixelFormat::RG16Float => vk::Format::R16G16_SFLOAT.as_raw() as u32,
             _ => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,
         };
         let render_metrics = crate::darwin::iokit_sim::render_display_metrics();
@@ -2205,7 +2368,7 @@ pub unsafe extern "C" fn hm_metal_objc_texture_snapshot(texture: u64) -> u64 {
         }
         let device = source.device();
         let mut descriptor = TextureDescriptor::texture_2d(
-            PixelFormat::BGRA8Unorm,
+            source.pixel_format(),
             source.width(),
             source.height(),
             false,
@@ -2213,7 +2376,17 @@ pub unsafe extern "C" fn hm_metal_objc_texture_snapshot(texture: u64) -> u64 {
         descriptor.usage = source.usage();
         descriptor.resource_options = source.resource_options();
         let destination = device.new_texture(&descriptor).map_err(|e| e.to_string())?;
-        let queue = device.new_command_queue().map_err(|e| e.to_string())?;
+        let queue = {
+            let src_vk = unsafe { device.raw().device.handle().as_raw() };
+            let shared = SHARED_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match shared {
+                Some(q) if unsafe { q.device().raw().device.handle().as_raw() } == src_vk => q,
+                _ => device.new_command_queue().map_err(|e| e.to_string())?,
+            }
+        };
         let command = queue.command_buffer().map_err(|e| e.to_string())?;
         let mut blit = command.blit_command_encoder().map_err(|e| e.to_string())?;
         blit.copy_from_texture_to_texture(
@@ -2439,20 +2612,57 @@ pub unsafe extern "C" fn hm_metal_objc_texture_get_bytes(
         let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
         if texture.storage_mode() == StorageMode::Private {
             use metal2vulkan_runtime::{BlitOption, Origin, Size};
+            static PRIVATE_RB_ERRS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let fail_private_rb = |step: &str, err: String| -> Result<i32, String> {
+                let full = format!(
+                    "StorageMode::Private readback failed ({step}) {}x{} fmt={:?} len={output_len}: {err}",
+                    texture.width(),
+                    texture.height(),
+                    texture.pixel_format()
+                );
+                if should_log_metal_err(&PRIVATE_RB_ERRS) {
+                    log_metal_diag(&format!("[METAL] {full}"));
+                }
+                Err(full)
+            };
             let device = texture.device();
-            let options = ResourceOptions::from_raw(0).map_err(|e| e.to_string())?;
-            let staging = device
-                .new_buffer(output_len as u64, options)
-                .map_err(|e| e.to_string())?;
-            let queue = device.new_command_queue().map_err(|e| e.to_string())?;
-            let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
-            let mut blit = cmd.blit_command_encoder().map_err(|e| e.to_string())?;
+            let options = match ResourceOptions::from_raw(0) {
+                Ok(o) => o,
+                Err(e) => return fail_private_rb("ResourceOptions", e.to_string()),
+            };
+            let staging = match device.new_buffer(output_len as u64, options) {
+                Ok(b) => b,
+                Err(e) => return fail_private_rb("new_buffer", e.to_string()),
+            };
+            let queue = {
+                let tex_vk = unsafe { device.raw().device.handle().as_raw() };
+                let shared = SHARED_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match shared {
+                    Some(q) if unsafe { q.device().raw().device.handle().as_raw() } == tex_vk => q,
+                    _ => match device.new_command_queue() {
+                        Ok(q) => q,
+                        Err(e) => return fail_private_rb("new_command_queue", e.to_string()),
+                    },
+                }
+            };
+            let cmd = match queue.command_buffer() {
+                Ok(c) => c,
+                Err(e) => return fail_private_rb("command_buffer", e.to_string()),
+            };
+            let mut blit = match cmd.blit_command_encoder() {
+                Ok(b) => b,
+                Err(e) => return fail_private_rb("blit_command_encoder", e.to_string()),
+            };
             let bpi = if bytes_per_image != 0 {
                 bytes_per_image
             } else {
                 bytes_per_row.saturating_mul(region.height)
             };
-            blit.copy_from_texture_to_buffer(
+            if let Err(e) = blit.copy_from_texture_to_buffer(
                 texture,
                 slice,
                 level,
@@ -2463,18 +2673,27 @@ pub unsafe extern "C" fn hm_metal_objc_texture_get_bytes(
                 bytes_per_row,
                 bpi,
                 BlitOption::None,
-            )
-            .map_err(|e| e.to_string())?;
-            blit.end_encoding().map_err(|e| e.to_string())?;
-            cmd.commit().map_err(|e| e.to_string())?;
-            cmd.wait_until_completed_for(Duration::from_secs(10))
-                .map_err(|_| "private texture readback timed out".to_string())?;
-            if cmd.status() != CommandBufferStatus::Completed {
-                return Err(command_buffer_failure(&cmd));
+            ) {
+                return fail_private_rb("copy_from_texture_to_buffer", e.to_string());
             }
-            let contents = staging
-                .contents()
-                .ok_or_else(|| "staging buffer has no CPU contents".to_string())?;
+            if let Err(e) = blit.end_encoding() {
+                return fail_private_rb("end_encoding", e.to_string());
+            }
+            if let Err(e) = cmd.commit() {
+                return fail_private_rb("commit", e.to_string());
+            }
+            if cmd.wait_until_completed_for(Duration::from_secs(10)).is_err() {
+                return fail_private_rb(
+                    "wait_timeout_10s",
+                    format!("cmd status={:?}", cmd.status()),
+                );
+            }
+            if cmd.status() != CommandBufferStatus::Completed {
+                return fail_private_rb("cmd_status", command_buffer_failure(&cmd));
+            }
+            let Some(contents) = staging.contents() else {
+                return fail_private_rb("staging_contents", "no CPU contents".to_string());
+            };
             unsafe {
                 ptr::copy_nonoverlapping(contents.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), output_len)
             };
@@ -3094,15 +3313,27 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
             owned_bytes = Some(upgraded);
         }
         let final_bytes = owned_bytes.as_deref().unwrap_or(bytes);
-        let library = dev.new_library_with_data(final_bytes).map_err(|e| {
-            let sample_end = final_bytes.len().min(184);
-            let sample = if final_bytes.len() > 88 {
-                &final_bytes[88..sample_end]
-            } else {
-                final_bytes
-            };
-            format!("{e} (fl88={sample:02x?})")
-        })?;
+        let library = match dev.new_library_with_data(final_bytes) {
+            Ok(lib) => lib,
+            Err(e) => {
+                let sample_end = final_bytes.len().min(184);
+                let sample = if final_bytes.len() > 88 {
+                    &final_bytes[88..sample_end]
+                } else {
+                    final_bytes
+                };
+                let msg = format!("{e} (fl88={sample:02x?})");
+                static LIB_DATA_ERR_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if should_log_metal_err(&LIB_DATA_ERR_LOGS) {
+                    log_metal_diag(&format!(
+                        "[METAL] new_library_with_data failed len={}: {msg}",
+                        final_bytes.len()
+                    ));
+                }
+                return Err(msg);
+            }
+        };
         Ok(owned_handle(library))
     })
 }
@@ -3161,7 +3392,20 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
                 let compiled_air = match disk_hit {
                     Some(hit) => hit,
                     None => {
-                        let fresh = crate::msl_compiler::compile_msl_to_air(src)?;
+                        let fresh = match crate::msl_compiler::compile_msl_to_air(src) {
+                            Ok(air) => air,
+                            Err(e) => {
+                                static MSL_ERR_LOGS: std::sync::atomic::AtomicU32 =
+                                    std::sync::atomic::AtomicU32::new(0);
+                                if should_log_metal_err(&MSL_ERR_LOGS) {
+                                    log_metal_diag(&format!(
+                                        "[METAL] compile_msl_to_air failed len={}: {e}",
+                                        bytes.len()
+                                    ));
+                                }
+                                return Err(e);
+                            }
+                        };
                         if let Some(dir) = cache_dir.as_deref() {
                             save_shader_disk_cache_async_by_key(
                                 dir,
@@ -3232,19 +3476,29 @@ pub unsafe extern "C" fn hm_metal_objc_probe_function_with_air(
     })
 }
 
-struct MtlFunctionCache {
-    by_key: HashMap<(u64, String), u64>,
-    handles: std::collections::HashSet<u64>,
+#[inline]
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
-fn mtl_function_cache() -> &'static Mutex<MtlFunctionCache> {
-    static CACHE: OnceLock<Mutex<MtlFunctionCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(MtlFunctionCache {
-            by_key: HashMap::new(),
-            handles: std::collections::HashSet::new(),
-        })
-    })
+fn mtl_function_cache() -> &'static Mutex<HashMap<(u64, String), Function>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, String), Function>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type MtlFuncDescBucketKey = (u64, u64, u64);
+
+fn mtl_function_descriptor_cache(
+) -> &'static Mutex<HashMap<MtlFuncDescBucketKey, Vec<(RuntimeFunctionDescriptor, Function)>>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<MtlFuncDescBucketKey, Vec<(RuntimeFunctionDescriptor, Function)>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Create a function from a real Metal library entry point.
@@ -3262,7 +3516,7 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function(
             .map_err(|e| e.to_string())?;
         let key = (library, name.to_string());
         if let Ok(cache) = mtl_function_cache().lock() {
-            if let Some(&handle) = cache.by_key.get(&key) {
+            if let Some(func) = cache.get(&key) {
                 static LOGGED_FUNC_CACHE: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED_FUNC_CACHE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -3279,21 +3533,19 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function(
                     #[cfg(not(all(target_os = "linux", not(test))))]
                     eprintln!("[TUNE] mtl_func_cache_active");
                 }
-                return Ok(handle);
+                return Ok(owned_handle(func.clone()));
             }
         }
         let function = unsafe { handle_ref::<Library>(library, "library")? }
             .new_function_with_name(name)
             .map_err(|e| e.to_string())?;
-        let handle = owned_handle(function);
         if let Ok(mut cache) = mtl_function_cache().lock() {
-            if cache.by_key.len() > 4096 {
-                cache.by_key.clear();
+            if cache.len() > 4096 {
+                cache.clear();
             }
-            cache.by_key.insert(key, handle);
-            cache.handles.insert(handle);
+            cache.insert(key, function.clone());
         }
-        Ok(handle)
+        Ok(owned_handle(function))
     })
 }
 
@@ -3353,9 +3605,28 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function_descriptor(
             }
             descriptor.constant_values = Some(values);
         }
+        let bucket_key = (library, fnv1a_64_bytes(name.as_bytes()), options);
+        if let Ok(cache) = mtl_function_descriptor_cache().lock() {
+            if let Some(entries) = cache.get(&bucket_key) {
+                for (desc, func) in entries {
+                    if desc == &descriptor {
+                        return Ok(owned_handle(func.clone()));
+                    }
+                }
+            }
+        }
         let function = unsafe { handle_ref::<Library>(library, "library")? }
             .new_function_with_descriptor(&descriptor)
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = mtl_function_descriptor_cache().lock() {
+            if cache.len() > 2048 {
+                cache.clear();
+            }
+            cache
+                .entry(bucket_key)
+                .or_default()
+                .push((descriptor, function.clone()));
+        }
         Ok(owned_handle(function))
     })
 }
@@ -3525,7 +3796,10 @@ pub unsafe extern "C" fn hm_metal_objc_render_pipeline_reflection(
 }
 
 /// Create a render pipeline from real vertex/fragment functions.
-type RenderPipelineCacheBucketKey = (u64, u64, u64, u32, u32, u32);
+/// Bucket key uses the underlying VkDevice raw handle + function name hashes +
+/// attachment formats rather than transient wrapper pointer addresses, preventing
+/// ABA mismatches and sharing cached PSOs across all handles to `SHARED_DEVICE`.
+type RenderPipelineCacheBucketKey = (u64, u64, u64, u32, u32, u32, u32);
 
 fn render_pipeline_cache(
 ) -> &'static Mutex<HashMap<RenderPipelineCacheBucketKey, Vec<(RenderPipelineDescriptor, RenderPipelineState)>>> {
@@ -3541,6 +3815,19 @@ fn new_or_cached_render_pipeline(
     fragment_handle: u64,
     descriptor: &RenderPipelineDescriptor,
 ) -> Result<RenderPipelineState, String> {
+    let dev = unsafe { handle_ref::<Device>(device_handle, "device")? };
+    let vk_dev_id = unsafe { dev.raw().device.handle().as_raw() };
+    let v_fn = unsafe { handle_ref::<Function>(vertex_handle, "vertex function")? };
+    let v_name = v_fn.name().to_owned();
+    let v_hash = fnv1a_64_bytes(v_name.as_bytes());
+    let (f_name, f_hash) = if fragment_handle != 0 {
+        let f_fn = unsafe { handle_ref::<Function>(fragment_handle, "fragment function")? };
+        let name = f_fn.name().to_owned();
+        let hash = fnv1a_64_bytes(name.as_bytes());
+        (name, hash)
+    } else {
+        (String::new(), 0)
+    };
     let color0 = descriptor.color_attachments[0]
         .as_ref()
         .map(|c| c.pixel_format.as_raw())
@@ -3549,12 +3836,17 @@ fn new_or_cached_render_pipeline(
         .depth_format
         .map(|f| f.as_raw())
         .unwrap_or(0);
+    let stencil = descriptor
+        .stencil_format
+        .map(|f| f.as_raw())
+        .unwrap_or(0);
     let bucket_key = (
-        device_handle,
-        vertex_handle,
-        fragment_handle,
+        vk_dev_id,
+        v_hash,
+        f_hash,
         color0,
         depth,
+        stencil,
         descriptor.raster_sample_count,
     );
     if let Ok(cache) = render_pipeline_cache().lock() {
@@ -3566,9 +3858,21 @@ fn new_or_cached_render_pipeline(
             }
         }
     }
-    let pipeline = unsafe { handle_ref::<Device>(device_handle, "device")? }
-        .new_render_pipeline_state(descriptor, &PipelineOptions::default())
-        .map_err(|e| e.to_string())?;
+    let pipeline = match dev.new_render_pipeline_state(descriptor, &PipelineOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            static RP_ERR_LOGS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let msg = e.to_string();
+            if should_log_metal_err(&RP_ERR_LOGS) {
+                log_metal_diag(&format!(
+                    "[METAL] render pipeline failed vs='{v_name}' fs='{f_name}' color0={color0} depth={depth} stencil={stencil} samples={}: {msg}",
+                    descriptor.raster_sample_count
+                ));
+            }
+            return Err(msg);
+        }
+    };
     if let Ok(mut cache) = render_pipeline_cache().lock() {
         if cache.len() > 8192 {
             let mut to_remove = Vec::with_capacity(2048);
@@ -3699,6 +4003,31 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SamplerCacheKey {
+    vk_dev_id: u64,
+    min_filter: u32,
+    mag_filter: u32,
+    mip_filter: u32,
+    s_address_mode: u32,
+    t_address_mode: u32,
+    r_address_mode: u32,
+    border_color: u32,
+    normalized_coordinates: bool,
+    lod_min_bits: u32,
+    lod_max_bits: u32,
+    lod_average: bool,
+    max_anisotropy: u32,
+    compare_function: u32,
+    reduction_mode: u32,
+    support_argument_buffers: bool,
+}
+
+fn sampler_state_cache() -> &'static Mutex<HashMap<SamplerCacheKey, SamplerState>> {
+    static CACHE: OnceLock<Mutex<HashMap<SamplerCacheKey, SamplerState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Create a real sampler state from the Objective-C descriptor. No sampler
 /// property is replaced with a scene-specific constant.
 ///
@@ -3717,35 +4046,85 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_sampler(
         fn raw(value: u64) -> Result<u32, String> {
             u32::try_from(value).map_err(|e| e.to_string())
         }
+        let min_filter_raw = raw(info.min_filter)?;
+        let mag_filter_raw = raw(info.mag_filter)?;
+        let mip_filter_raw = raw(info.mip_filter)?;
+        let s_addr_raw = raw(info.s_address_mode)?;
+        let t_addr_raw = raw(info.t_address_mode)?;
+        let r_addr_raw = raw(info.r_address_mode)?;
+        let border_raw = raw(info.border_color)?;
+        let max_aniso = raw(info.max_anisotropy)?.max(1);
+        let cmp_raw = raw(info.compare_function)?;
+        let reduction_raw = raw(info.reduction_mode)?;
+        let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
+        let cache_key = SamplerCacheKey {
+            vk_dev_id: unsafe { dev_ref.raw().device.handle().as_raw() },
+            min_filter: min_filter_raw,
+            mag_filter: mag_filter_raw,
+            mip_filter: mip_filter_raw,
+            s_address_mode: s_addr_raw,
+            t_address_mode: t_addr_raw,
+            r_address_mode: r_addr_raw,
+            border_color: border_raw,
+            normalized_coordinates: info.normalized_coordinates != 0,
+            lod_min_bits: info.lod_min_clamp.to_bits(),
+            lod_max_bits: info.lod_max_clamp.to_bits(),
+            lod_average: info.lod_average != 0,
+            max_anisotropy: max_aniso,
+            compare_function: cmp_raw,
+            reduction_mode: reduction_raw,
+            support_argument_buffers: info.support_argument_buffers != 0,
+        };
+        if let Ok(cache) = sampler_state_cache().lock() {
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok(owned_handle(cached.clone()));
+            }
+        }
         let mut descriptor = SamplerDescriptor::new();
         descriptor.min_filter =
-            SamplerMinMagFilter::try_from(raw(info.min_filter)?).map_err(|e| e.to_string())?;
+            SamplerMinMagFilter::try_from(min_filter_raw).map_err(|e| e.to_string())?;
         descriptor.mag_filter =
-            SamplerMinMagFilter::try_from(raw(info.mag_filter)?).map_err(|e| e.to_string())?;
+            SamplerMinMagFilter::try_from(mag_filter_raw).map_err(|e| e.to_string())?;
         descriptor.mip_filter =
-            SamplerMipFilter::try_from(raw(info.mip_filter)?).map_err(|e| e.to_string())?;
+            SamplerMipFilter::try_from(mip_filter_raw).map_err(|e| e.to_string())?;
         descriptor.s_address_mode =
-            SamplerAddressMode::try_from(raw(info.s_address_mode)?).map_err(|e| e.to_string())?;
+            SamplerAddressMode::try_from(s_addr_raw).map_err(|e| e.to_string())?;
         descriptor.t_address_mode =
-            SamplerAddressMode::try_from(raw(info.t_address_mode)?).map_err(|e| e.to_string())?;
+            SamplerAddressMode::try_from(t_addr_raw).map_err(|e| e.to_string())?;
         descriptor.r_address_mode =
-            SamplerAddressMode::try_from(raw(info.r_address_mode)?).map_err(|e| e.to_string())?;
+            SamplerAddressMode::try_from(r_addr_raw).map_err(|e| e.to_string())?;
         descriptor.border_color =
-            SamplerBorderColor::try_from(raw(info.border_color)?).map_err(|e| e.to_string())?;
+            SamplerBorderColor::try_from(border_raw).map_err(|e| e.to_string())?;
         descriptor.normalized_coordinates = info.normalized_coordinates != 0;
         descriptor.lod_min_clamp = info.lod_min_clamp;
         descriptor.lod_max_clamp = info.lod_max_clamp;
         descriptor.lod_average = info.lod_average != 0;
-        descriptor.max_anisotropy = raw(info.max_anisotropy)?;
+        descriptor.max_anisotropy = max_aniso;
         descriptor.compare_function =
-            CompareFunction::try_from(raw(info.compare_function)?).map_err(|e| e.to_string())?;
+            CompareFunction::try_from(cmp_raw).map_err(|e| e.to_string())?;
         descriptor.reduction_mode =
-            SamplerReductionMode::try_from(raw(info.reduction_mode)?).map_err(|e| e.to_string())?;
+            SamplerReductionMode::try_from(reduction_raw).map_err(|e| e.to_string())?;
         let mut options = SamplerStateOptions::default();
         options.support_argument_buffers = info.support_argument_buffers != 0;
-        let sampler = unsafe { handle_ref::<Device>(device, "device")? }
-            .new_sampler_state_with_options(&descriptor, options)
-            .map_err(|e| e.to_string())?;
+        let sampler = match dev_ref.new_sampler_state_with_options(&descriptor, options) {
+            Ok(s) => s,
+            Err(e) => {
+                static SAMPLER_ERR_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let msg = e.to_string();
+                if should_log_metal_err(&SAMPLER_ERR_LOGS) {
+                    log_metal_diag(&format!(
+                        "[METAL] new_sampler_state failed min={min_filter_raw} mag={mag_filter_raw} mip={mip_filter_raw} addr=({s_addr_raw},{t_addr_raw},{r_addr_raw}) border={border_raw} aniso={max_aniso} cmp={cmp_raw} red={reduction_raw}: {msg}"
+                    ));
+                }
+                return Err(msg);
+            }
+        };
+        if let Ok(mut cache) = sampler_state_cache().lock() {
+            if cache.len() < 1024 {
+                cache.insert(cache_key, sampler.clone());
+            }
+        }
         Ok(owned_handle(sampler))
     })
 }
@@ -3771,7 +4150,10 @@ pub unsafe extern "C" fn hm_metal_objc_library_clone(library: u64) -> u64 {
 pub unsafe extern "C" fn hm_metal_objc_library_release(library: u64) {
     protect((), || {
         if let Ok(mut cache) = mtl_function_cache().lock() {
-            cache.by_key.retain(|(lib, _), _| *lib != library);
+            cache.retain(|(lib, _), _| *lib != library);
+        }
+        if let Ok(mut dcache) = mtl_function_descriptor_cache().lock() {
+            dcache.retain(|&(lib, _, _), _| lib != library);
         }
         unsafe { release_handle::<Library>(library) };
         Ok(())
@@ -3790,14 +4172,6 @@ pub unsafe extern "C" fn hm_metal_objc_function_clone(function: u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_release(function: u64) {
     protect((), || {
-        if let Ok(cache) = mtl_function_cache().lock() {
-            if cache.handles.contains(&function) {
-                return Ok(());
-            }
-        }
-        if let Ok(mut ccache) = compute_pipeline_cache().lock() {
-            ccache.retain(|&(_, fn_h), _| fn_h != function);
-        }
         unsafe { release_handle::<Function>(function) };
         Ok(())
     });
@@ -3820,8 +4194,23 @@ pub unsafe extern "C" fn hm_metal_objc_pipeline_release(pipeline: u64) {
     });
 }
 
-fn compute_pipeline_cache() -> &'static Mutex<HashMap<(u64, u64), ComputePipelineState>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), ComputePipelineState>>> = OnceLock::new();
+type ComputePipelineCacheBucketKey = (u64, u64);
+
+fn compute_pipeline_cache(
+) -> &'static Mutex<
+    HashMap<
+        ComputePipelineCacheBucketKey,
+        Vec<(metal2vulkan::pipeline::FunctionDescriptor, ComputePipelineState)>,
+    >,
+> {
+    static CACHE: OnceLock<
+        Mutex<
+            HashMap<
+                ComputePipelineCacheBucketKey,
+                Vec<(metal2vulkan::pipeline::FunctionDescriptor, ComputePipelineState)>,
+            >,
+        >,
+    > = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -3832,16 +4221,37 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
     compute_function: u64,
 ) -> u64 {
     protect(0, || {
-        if let Ok(cache) = compute_pipeline_cache().lock() {
-            if let Some(cached) = cache.get(&(device, compute_function)) {
-                return Ok(owned_handle(cached.clone()));
-            }
-        }
         let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
         let function = unsafe { handle_ref::<Function>(compute_function, "compute function")? };
-        let pipeline = dev_ref
+        let vk_dev_id = unsafe { dev_ref.raw().device.handle().as_raw() };
+        let fn_desc = function.function_descriptor();
+        let bucket_key = (vk_dev_id, fnv1a_64_bytes(function.name().as_bytes()));
+        if let Ok(cache) = compute_pipeline_cache().lock() {
+            if let Some(entries) = cache.get(&bucket_key) {
+                for (desc, cached) in entries {
+                    if desc == &fn_desc {
+                        return Ok(owned_handle(cached.clone()));
+                    }
+                }
+            }
+        }
+        let pipeline = match dev_ref
             .new_compute_pipeline_state_with_function(function, &PipelineOptions::default())
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(p) => p,
+            Err(e) => {
+                static CP_ERR_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let msg = e.to_string();
+                if should_log_metal_err(&CP_ERR_LOGS) {
+                    log_metal_diag(&format!(
+                        "[METAL] compute pipeline failed fn='{}': {msg}",
+                        function.name()
+                    ));
+                }
+                return Err(msg);
+            }
+        };
         if let Ok(mut cache) = compute_pipeline_cache().lock() {
             if cache.len() > 2048 {
                 let mut to_remove = Vec::with_capacity(512);
@@ -3852,7 +4262,10 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
                     cache.remove(&k);
                 }
             }
-            cache.insert((device, compute_function), pipeline.clone());
+            cache
+                .entry(bucket_key)
+                .or_default()
+                .push((fn_desc, pipeline.clone()));
             static LOGGED_CP_CACHE: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_CP_CACHE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4017,8 +4430,9 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
             if slot.texture == 0 {
                 continue;
             }
-            color.texture =
-                Some(unsafe { handle_ref::<Texture>(slot.texture, "texture")? }.clone());
+            let tex = unsafe { handle_ref::<Texture>(slot.texture, "texture")? };
+            let is_memoryless = tex.storage_mode() == StorageMode::Memoryless;
+            color.texture = Some(tex.clone());
             mark_tex_iosurface_gpu_dirty(slot.texture);
             color.level = slot.level;
             color.slice = slot.slice;
@@ -4035,6 +4449,15 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
                 slot.clear_blue,
                 slot.clear_alpha,
             );
+            // Match `_ex`: on TBDR Maleoon 910/920C, VK_ATTACHMENT_LOAD_OP_CLEAR is
+            // free in tile memory and keeps metal2vulkan on its inline primary-CB path.
+            if !is_memoryless
+                && color.load_action == LoadAction::DontCare
+                && color.store_action == StoreAction::Store
+            {
+                color.load_action = LoadAction::Clear;
+                color.clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
+            }
         }
         pass.render_target_array_length = info.render_target_array_length;
         pass.render_target_width = info.render_target_width;
@@ -4725,6 +5148,12 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
     })
 }
 
+fn depth_stencil_cache() -> &'static Mutex<HashMap<(u64, DepthStencilDescriptor), DepthStencilState>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, DepthStencilDescriptor), DepthStencilState>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_depth_stencil_state(
     device: u64,
@@ -4766,9 +5195,21 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_depth_stencil_state(
         if info.has_back_stencil != 0 {
             desc.back_face_stencil = make_stencil(info.back_stencil)?;
         }
-        let state = unsafe { handle_ref::<Device>(device, "device")? }
+        let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
+        let key = (unsafe { dev_ref.raw().device.handle().as_raw() }, desc);
+        if let Ok(cache) = depth_stencil_cache().lock() {
+            if let Some(cached) = cache.get(&key) {
+                return Ok(owned_handle(cached.clone()));
+            }
+        }
+        let state = dev_ref
             .new_depth_stencil_state(&desc)
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = depth_stencil_cache().lock() {
+            if cache.len() < 1024 {
+                cache.insert(key, state.clone());
+            }
+        }
         Ok(owned_handle(state))
     })
 }
@@ -5901,12 +6342,17 @@ pub unsafe extern "C" fn hm_metal_objc_glass_render_batch(
     _device: u64,
     _queue: u64,
     _target_texture: u64,
-    _prev_cmd: u64,
+    prev_cmd: u64,
     _next_cmd: u64,
     _descs: *const crate::gpu::glass_registry::HmGlassDescriptor,
     _count: usize,
     _blur_epoch: u64,
 ) -> i32 {
+    if prev_cmd != 0 {
+        // Ensure prior draws recorded into `prev_cmd` are committed before the
+        // caller swaps to `next_cmd`, preventing dropped geometry.
+        unsafe { hm_metal_objc_command_buffer_commit(prev_cmd) };
+    }
     0
 }
 
@@ -5915,11 +6361,14 @@ pub unsafe extern "C" fn hm_metal_objc_glass_render(
     _device: u64,
     _queue: u64,
     _target_texture: u64,
-    _prev_cmd: u64,
+    prev_cmd: u64,
     _next_cmd: u64,
     _desc: *const crate::gpu::glass_registry::HmGlassDescriptor,
     _blur_epoch: u64,
 ) -> i32 {
+    if prev_cmd != 0 {
+        unsafe { hm_metal_objc_command_buffer_commit(prev_cmd) };
+    }
     0
 }
 

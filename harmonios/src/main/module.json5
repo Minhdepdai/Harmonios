@@ -35,6 +35,9 @@
         "name": "ohos.permission.GYROSCOPE"
       },
       {
+        "name": "ohos.permission.ACCESS_BIOMETRIC"
+      },
+      {
         "name": "ohos.permission.MICROPHONE",
         "reason": "$string:permission_microphone_reason",
         "usedScene": {

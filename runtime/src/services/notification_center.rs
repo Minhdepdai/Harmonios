@@ -370,17 +370,27 @@ impl NativeNotifydEngine {
         match id {
             CHECK_IN | FILTERED_CHECK_IN => {
                 if let Some(d) = disp {
-                    let mut reply = Self::make_simple_reply(
-                        reply_port,
-                        d,
-                        id,
-                        48,
-                        KernReturn::Success.code() as i32,
-                    );
-                    put(&mut reply, 36, IPC_VERSION);
-                    put(&mut reply, 40, 0); // server_pid = 0 (in-process)
-                    put(&mut reply, 44, 0); // status = NOTIFY_STATUS_OK
-                    outcome.reply = Some(reply);
+                    if request.len() != 24 || complex {
+                        outcome.reply = Some(Self::make_simple_reply(
+                            reply_port,
+                            d,
+                            id,
+                            36,
+                            MigReturn::BadArguments.as_i32(),
+                        ));
+                    } else {
+                        let mut reply = Self::make_simple_reply(
+                            reply_port,
+                            d,
+                            id,
+                            48,
+                            KernReturn::Success.code() as i32,
+                        );
+                        put(&mut reply, 36, IPC_VERSION);
+                        put(&mut reply, 40, 0); // server_pid = 0 (in-process)
+                        put(&mut reply, 44, 0); // status = NOTIFY_STATUS_OK
+                        outcome.reply = Some(reply);
+                    }
                 }
             }
 
@@ -794,7 +804,21 @@ impl NativeNotifydEngine {
 }
 
 #[derive(Debug, Default)]
-pub struct NotificationCenterService;
+pub struct NotificationCenterService {
+    engine: NativeNotifydEngine,
+}
+
+impl NotificationCenterService {
+    pub fn new() -> Self {
+        Self {
+            engine: NativeNotifydEngine::new(),
+        }
+    }
+
+    pub fn engine(&self) -> &NativeNotifydEngine {
+        &self.engine
+    }
+}
 
 impl SystemService for NotificationCenterService {
     fn name(&self) -> &'static str {
@@ -833,35 +857,32 @@ impl SystemService for NotificationCenterService {
         {
             return None;
         }
-        let reply_port = word(request, 12)?;
-        if reply_port == 0 {
-            return None;
-        }
-        let id = word(request, 20)?;
-        let request_bits = word(request, 0)?;
-        let disposition = NativeNotifydEngine::reply_disposition(request_bits)?;
-        let result = match id {
-            CHECK_IN | FILTERED_CHECK_IN if request.len() == 24 && request_bits >> 31 == 0 => {
-                KernReturn::Success.code() as i32
+        let outcome = self.engine.handle_mig(process, request);
+        for delivery in outcome.deliveries {
+            let msg = NativeNotifydEngine::build_delivery_message(delivery);
+            if delivery.target_pid == process.pid {
+                let _ = crate::darwin::xpc::queue_mach_notification(
+                    process,
+                    delivery.target_port,
+                    &msg,
+                );
+            } else {
+                let _ = process.mach_hub.send_kernel_notification(
+                    delivery.target_pid,
+                    delivery.target_port,
+                    msg,
+                );
             }
-            CHECK_IN | FILTERED_CHECK_IN => MigReturn::BadArguments.as_i32(),
-            _ => MigReturn::BadId.as_i32(),
-        };
-        let length = if result == 0 { 48 } else { 36 };
-        reply_buf.get_mut(..length)?.fill(0);
-        put(reply_buf, 0, disposition << 8);
-        put(reply_buf, 4, length as u32);
-        put(reply_buf, 12, reply_port);
-        put(reply_buf, 20, id.wrapping_add(100));
-        reply_buf[24..32].copy_from_slice(&NDR);
-        put(reply_buf, 32, result as u32);
-        if result == 0 {
-            put(reply_buf, 36, IPC_VERSION);
-            // Libnotify only installs a process-exit watch for a nonzero
-            // server PID. This endpoint has no independently running daemon.
-            put(reply_buf, 40, 0);
         }
-        Some(MachServiceResult::Reply(length))
+        if let Some(reply) = outcome.reply {
+            if reply.len() > reply_buf.len() {
+                return None;
+            }
+            reply_buf[..reply.len()].copy_from_slice(&reply);
+            Some(MachServiceResult::Reply(reply.len()))
+        } else {
+            Some(MachServiceResult::Accepted)
+        }
     }
 }
 
@@ -1021,5 +1042,84 @@ mod tests {
         assert_eq!(engine.handle_mig(&proc_b, &post_beta).deliveries.len(), 1);
         engine.unregister_pid(101);
         assert!(engine.handle_mig(&proc_b, &post_beta).deliveries.is_empty());
+    }
+
+    #[test]
+    fn service_handle_mach_routes_register_state_and_post() {
+        let svc = NotificationCenterService::new();
+        let proc = Process::new(88, 1, 88);
+        let svc_port = svc.bootstrap_port(&proc).expect("bootstrap port");
+        let mut reply_buf = [0u8; 256];
+
+        // 1. GENERATE_COMMON_PORT (1025)
+        let rp = proc.ports.construct(0).unwrap();
+        let mut gen_req = vec![0u8; 24];
+        put(&mut gen_req, 0, 0x1513);
+        put(&mut gen_req, 4, 24);
+        put(&mut gen_req, 12, rp);
+        put(&mut gen_req, 20, ROUTINE_GENERATE_COMMON_PORT);
+        let gen_res = svc
+            .handle_mach(&gen_req, svc_port, &proc, &mut reply_buf)
+            .expect("generate common port");
+        assert_eq!(gen_res, MachServiceResult::Reply(52));
+        let common_port = word(&reply_buf, 28).unwrap();
+        assert_ne!(common_port, 0);
+
+        // 2. REGISTER_COMMON_PORT (1026) simpleroutine (reply_port == 0)
+        let reg_req = build_mig_cstring_req(
+            ROUTINE_REGISTER_COMMON_PORT,
+            0,
+            "com.example.standalone.event",
+            &[11],
+        );
+        assert_eq!(
+            svc.handle_mach(&reg_req, svc_port, &proc, &mut reply_buf),
+            Some(MachServiceResult::Accepted)
+        );
+
+        // 3. SET_STATE_3 (1020)
+        let set_rp = proc.ports.construct(0).unwrap();
+        let mut set_req = vec![0u8; 48];
+        put(&mut set_req, 0, 0x1513);
+        put(&mut set_req, 4, 48);
+        put(&mut set_req, 12, set_rp);
+        put(&mut set_req, 20, ROUTINE_SET_STATE_3);
+        set_req[24..32].copy_from_slice(&NDR);
+        put(&mut set_req, 32, 11);
+        NativeNotifydEngine::write_u64(&mut set_req, 36, 99);
+        assert_eq!(
+            svc.handle_mach(&set_req, svc_port, &proc, &mut reply_buf),
+            Some(MachServiceResult::Reply(48))
+        );
+        let nid = NativeNotifydEngine::read_u64(&reply_buf, 36).unwrap();
+        assert_ne!(nid, 0);
+
+        // 4. GET_STATE_2 (1017) -> sees 99
+        let get_rp = proc.ports.construct(0).unwrap();
+        let mut get_req = vec![0u8; 40];
+        put(&mut get_req, 0, 0x1513);
+        put(&mut get_req, 4, 40);
+        put(&mut get_req, 12, get_rp);
+        put(&mut get_req, 20, ROUTINE_GET_STATE_2);
+        get_req[24..32].copy_from_slice(&NDR);
+        NativeNotifydEngine::write_u64(&mut get_req, 32, nid);
+        assert_eq!(
+            svc.handle_mach(&get_req, svc_port, &proc, &mut reply_buf),
+            Some(MachServiceResult::Reply(48))
+        );
+        assert_eq!(NativeNotifydEngine::read_u64(&reply_buf, 36), Some(99));
+
+        // 5. POST_2 (1008) -> returns reply and queues local notification on common_port
+        let post_rp = proc.ports.construct(0).unwrap();
+        let post_req = build_mig_cstring_req(
+            ROUTINE_POST_2,
+            post_rp,
+            "com.example.standalone.event",
+            &[0],
+        );
+        assert_eq!(
+            svc.handle_mach(&post_req, svc_port, &proc, &mut reply_buf),
+            Some(MachServiceResult::Reply(48))
+        );
     }
 }

@@ -56,7 +56,9 @@ struct OhAudioBackend {
     AudioRendererCtrlFn audioRendererStop = nullptr;
     AudioRendererCtrlFn audioRendererPause = nullptr;
     AudioRendererCtrlFn audioRendererRelease = nullptr;
+    std::mutex sessionMutex;
     void *audioSessionMgr = nullptr;
+    bool sessionActivated = false;
 
     void EnsureLoaded()
     {
@@ -259,13 +261,13 @@ struct OhAudioBackend {
     {
         EnsureLoaded();
         if (!getAudioSessionMgr || !activateAudioSession || !deactivateAudioSession) return true;
+        std::lock_guard<std::mutex> lock(sessionMutex);
         if (!audioSessionMgr) {
             void *mgr = nullptr;
             if (getAudioSessionMgr(&mgr) == 0 && mgr) audioSessionMgr = mgr;
         }
         if (!audioSessionMgr) return true;
 #if defined(__OHOS__)
-        static bool sessionActivated = false;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
             "SetAudioSessionActive active=%{public}d was=%{public}d", active ? 1 : 0, sessionActivated ? 1 : 0);
         if (active) {
@@ -311,11 +313,17 @@ struct AudioGuestState {
     bool sessionInstalled = false;
     bool engineInstalled = false;
     bool avAudioPlayerInstalled = false;
+    bool captureDeviceInstalled = false;
+    bool capturePreviewInstalled = false;
     bool audioUnitGotPatched = false;
     void *stubAudioSession = nullptr;
     void *stubAudioSessionDelegate = nullptr;
     void *stubAudioRoute = nullptr;
     void *cachedAudioFormat = nullptr;
+    void *lastPreviewLayer = nullptr;
+    void (*origHandleNotif)(void *, void *, void *, void *) = nullptr;
+    void (*origDidBecomeVis)(void *, void *, bool) = nullptr;
+    GuestSceneCalls notifCalls {};
     OrigFindNextFn origAudioCompFindNext = nullptr;
     OrigInstanceNewFn origAudioCompNew = nullptr;
     OrigInstanceDisposeFn origAudioCompDispose = nullptr;
@@ -332,6 +340,13 @@ struct AudioGuestState {
 };
 
 PerGuestState<AudioGuestState> gAudioGuest;
+std::mutex gAudioStubMutex;
+
+uint64_t CurrentAudioGuestKey()
+{
+    const auto &session = CurrentSession();
+    return session.logicalPid ? session.logicalPid : session.g_guestBegin;
+}
 
 
 bool HookAudioSessionSetActive(void *, void *, bool active, void **errorOut)
@@ -468,6 +483,12 @@ void *HookAudioSessionEmptyArray(void *, void *)
     return CreateGuestEmptyArray(calls);
 }
 
+uint64_t HookAudioSessionRecordPermission(void *, void *)
+{
+    GuestX18Guard guard;
+    return 0x67726e74ULL; // 'grnt' = AVAudioSessionRecordPermissionGranted
+}
+
 void HookAudioSessionRequestPerm(void *, void *, void *block)
 {
     GuestX18Guard guard;
@@ -476,7 +497,28 @@ void HookAudioSessionRequestPerm(void *, void *, void *block)
         struct BlockLit { void *isa; int32_t flags; int32_t reserved; void *invoke; };
         auto *lit = reinterpret_cast<BlockLit *>(block);
         if (lit && lit->invoke) {
-            reinterpret_cast<PermBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(block, false);
+            SyncCurrentGuestX18();
+            reinterpret_cast<PermBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(block, true);
+        }
+    }
+}
+
+int64_t HookCaptureDeviceAuthStatus(void *, void *, void *)
+{
+    GuestX18Guard guard;
+    return 3; // AVAuthorizationStatusAuthorized
+}
+
+void HookCaptureDeviceRequestAccess(void *, void *, void *, void *completionHandler)
+{
+    GuestX18Guard guard;
+    if (completionHandler) {
+        using AccessBlock = void (*)(void *, bool);
+        struct BlockLit { void *isa; int32_t flags; int32_t reserved; void *invoke; };
+        auto *lit = reinterpret_cast<BlockLit *>(completionHandler);
+        if (lit && lit->invoke) {
+            SyncCurrentGuestX18();
+            reinterpret_cast<AccessBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(completionHandler, true);
         }
     }
 }
@@ -505,6 +547,7 @@ void *HookAudioStubInit(void *self, void *)
 
 void *EnsureStubAudioRoute(GuestSceneCalls &calls)
 {
+    std::lock_guard<std::mutex> lock(gAudioStubMutex);
     auto &ag = gAudioGuest.current();
     if (ag.stubAudioRoute) return ag.stubAudioRoute;
     void *cls = calls.getClass("HMStubAudioSessionRoute");
@@ -569,9 +612,14 @@ void *HookAudioSessionSharedInstance(void *, void *)
 {
     GuestX18Guard guard;
     GuestSceneCalls calls;
+    {
+        auto &agFast = gAudioGuest.current();
+        if (agFast.stubAudioSession) return agFast.stubAudioSession;
+    }
+    EnsureStubAudioRoute(calls);
+    std::lock_guard<std::mutex> lock(gAudioStubMutex);
     auto &ag = gAudioGuest.current();
     if (ag.stubAudioSession) return ag.stubAudioSession;
-    EnsureStubAudioRoute(calls);
     void *cls = calls.getClass("HMStubAudioSession");
     if (!cls) {
         using AllocClsFn = void *(*)(void *, const char *, size_t);
@@ -605,7 +653,7 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("mode"), reinterpret_cast<void *>(&HookAudioSessionMode), "@@:");
         addMethod(cls, calls.selector("categoryOptions"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
         addMethod(cls, calls.selector("routeSharingPolicy"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
-        addMethod(cls, calls.selector("recordPermission"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("recordPermission"), reinterpret_cast<void *>(&HookAudioSessionRecordPermission), "Q@:");
         addMethod(cls, calls.selector("outputVolume"), reinterpret_cast<void *>(&HookAudioSessionVolume), "f@:");
         addMethod(cls, calls.selector("sampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
         addMethod(cls, calls.selector("preferredSampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
@@ -1883,6 +1931,7 @@ struct OhAvPlayerApi {
     using SetVolumeFn = int32_t (*)(void *player, float left, float right);
     using SetLoopingFn = int32_t (*)(void *player, bool loop);
     using SeekFn = int32_t (*)(void *player, int32_t ms, int32_t mode);
+    using GetTimeFn = int32_t (*)(void *player, int32_t *ms);
     using OnInfoFn = void (*)(void *player, int32_t type, int32_t extra);
     using OnErrorFn = void (*)(void *player, int32_t errorCode, const char *errorMsg);
     struct Callback {
@@ -1902,6 +1951,8 @@ struct OhAvPlayerApi {
     SetVolumeFn setVolume = nullptr;
     SetLoopingFn setLooping = nullptr;
     SeekFn seek = nullptr;
+    GetTimeFn getDuration = nullptr;
+    GetTimeFn getCurrentTime = nullptr;
     SetCallbackFn setCallback = nullptr;
     bool available = false;
 
@@ -1926,6 +1977,8 @@ struct OhAvPlayerApi {
             setVolume = reinterpret_cast<SetVolumeFn>(dlsym(h, "OH_AVPlayer_SetVolume"));
             setLooping = reinterpret_cast<SetLoopingFn>(dlsym(h, "OH_AVPlayer_SetLooping"));
             seek = reinterpret_cast<SeekFn>(dlsym(h, "OH_AVPlayer_Seek"));
+            getDuration = reinterpret_cast<GetTimeFn>(dlsym(h, "OH_AVPlayer_GetDuration"));
+            getCurrentTime = reinterpret_cast<GetTimeFn>(dlsym(h, "OH_AVPlayer_GetCurrentTime"));
             setCallback = reinterpret_cast<SetCallbackFn>(dlsym(h, "OH_AVPlayer_SetPlayerCallback"));
             available = (create && setFdSource && prepare && play && pause && stop && release);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
@@ -1937,13 +1990,17 @@ struct OhAvPlayerApi {
 OhAvPlayerApi gOhAvPlayer;
 
 struct HmAvAudioPlayer {
-    uint64_t guestBegin = 0;
+    uint64_t guestKey = 0;
     void *ohPlayer = nullptr;
     int fd = -1;
     int32_t state = 0; // AVPlayerState: 0=IDLE, 1=INITIALIZED, 2=PREPARED, 3=PLAYING, 4=PAUSED, 5=STOPPED, 6=COMPLETED
     bool wantPlay = false;
     bool pausedByBackground = false;
     float volume = 1.0f;
+    float pan = 0.0f;
+    float rate = 1.0f;
+    bool enableRate = false;
+    bool meteringEnabled = false;
     int64_t loops = 0;
     void *delegate = nullptr;
     std::string path;
@@ -2069,22 +2126,26 @@ void *InitAvAudioPlayerCommon(void *self, void *urlObj, void *dataObj, void **ou
     }
 
     auto *st = new HmAvAudioPlayer();
-    st->guestBegin = CurrentSession().g_guestBegin;
+    st->guestKey = CurrentAudioGuestKey();
     st->ohPlayer = ohPlayer;
     st->fd = fd;
     st->path = label;
+    HmAvAudioPlayer *oldToRelease = nullptr;
     {
         std::lock_guard<std::mutex> lock(gAvPlayersMutex);
         auto oldIt = gAvPlayersByGuest.find(self);
         if (oldIt != gAvPlayersByGuest.end() && oldIt->second) {
-            HmAvAudioPlayer *old = oldIt->second;
-            gAvPlayersByOh.erase(old->ohPlayer);
-            if (old->ohPlayer && gOhAvPlayer.release) gOhAvPlayer.release(old->ohPlayer);
-            if (old->fd >= 0) ::close(old->fd);
-            delete old;
+            oldToRelease = oldIt->second;
+            gAvPlayersByOh.erase(oldToRelease->ohPlayer);
         }
         gAvPlayersByGuest[self] = st;
         gAvPlayersByOh[ohPlayer] = st;
+    }
+    if (oldToRelease) {
+        if (oldToRelease->ohPlayer && gOhAvPlayer.stop) gOhAvPlayer.stop(oldToRelease->ohPlayer);
+        if (oldToRelease->ohPlayer && gOhAvPlayer.release) gOhAvPlayer.release(oldToRelease->ohPlayer);
+        if (oldToRelease->fd >= 0) ::close(oldToRelease->fd);
+        delete oldToRelease;
     }
 
     if (gOhAvPlayer.setCallback) {
@@ -2283,6 +2344,146 @@ void HookAvAudioPlayerSetCurrentTime(void *self, void *, double secs)
         const int32_t ms = static_cast<int32_t>(std::max(0.0, secs * 1000.0));
         gOhAvPlayer.seek(ohPlayer, ms, 0);
     }
+}
+
+double HookAvAudioPlayerCurrentTime(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return 0.0;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.getCurrentTime && state >= 2 && state <= 6) {
+        int32_t ms = 0;
+        if (gOhAvPlayer.getCurrentTime(ohPlayer, &ms) == 0 && ms >= 0) {
+            return static_cast<double>(ms) / 1000.0;
+        }
+    }
+    return 0.0;
+}
+
+double HookAvAudioPlayerDuration(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return 0.0;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.getDuration && state >= 2 && state <= 6) {
+        int32_t ms = 0;
+        if (gOhAvPlayer.getDuration(ohPlayer, &ms) == 0 && ms >= 0) {
+            return static_cast<double>(ms) / 1000.0;
+        }
+    }
+    return 0.0;
+}
+
+double HookAvAudioPlayerZeroDouble(void *, void *)
+{
+    GuestX18Guard guard;
+    return 0.0;
+}
+
+bool HookAvAudioPlayerPlayAtTime(void *self, void *sel, double)
+{
+    return HookAvAudioPlayerPlay(self, sel);
+}
+
+void HookAvAudioPlayerSetVolumeFade(void *self, void *sel, float vol, double)
+{
+    HookAvAudioPlayerSetVolume(self, sel, vol);
+}
+
+void HookAvAudioPlayerSetPan(void *self, void *, float pan)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    if (it != gAvPlayersByGuest.end() && it->second) it->second->pan = std::clamp(pan, -1.0f, 1.0f);
+}
+
+float HookAvAudioPlayerPan(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->pan : 0.0f;
+}
+
+void HookAvAudioPlayerSetEnableRate(void *self, void *, bool enable)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    if (it != gAvPlayersByGuest.end() && it->second) it->second->enableRate = enable;
+}
+
+bool HookAvAudioPlayerEnableRate(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->enableRate : false;
+}
+
+void HookAvAudioPlayerSetRate(void *self, void *, float rate)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    if (it != gAvPlayersByGuest.end() && it->second) it->second->rate = std::clamp(rate, 0.5f, 2.0f);
+}
+
+float HookAvAudioPlayerRate(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->rate : 1.0f;
+}
+
+uint64_t HookAvAudioPlayerChannels(void *, void *)
+{
+    GuestX18Guard guard;
+    return 2;
+}
+
+void HookAvAudioPlayerSetMetering(void *self, void *, bool enabled)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    if (it != gAvPlayersByGuest.end() && it->second) it->second->meteringEnabled = enabled;
+}
+
+bool HookAvAudioPlayerMetering(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->meteringEnabled : false;
+}
+
+float HookAvAudioPlayerSilentPower(void *, void *, uint64_t)
+{
+    GuestX18Guard guard;
+    return -160.0f;
+}
+
+void *HookAvAudioPlayerNil(void *, void *)
+{
+    GuestX18Guard guard;
+    return nullptr;
 }
 
 void HookAvAudioPlayerDealloc(void *self, void *)
@@ -2947,12 +3148,13 @@ void SetAudioOutputPaused(bool paused)
             if (b.audioRendererStart) b.audioRendererStart(u->ohRenderer);
         }
     }
+    const uint64_t guestKey = CurrentAudioGuestKey();
     std::vector<std::pair<void *, bool>> avActions;
     {
         std::lock_guard<std::mutex> lock(gAvPlayersMutex);
         for (auto &kv : gAvPlayersByGuest) {
             HmAvAudioPlayer *p = kv.second;
-            if (!p || p->guestBegin != base || !p->ohPlayer) continue;
+            if (!p || p->guestKey != guestKey || !p->ohPlayer) continue;
             if (paused) {
                 if (!p->pausedByBackground) {
                     p->pausedByBackground = true;
@@ -3006,12 +3208,13 @@ void ResetAudioKit()
         StopOhRendererForUnit(u);
         delete u;
     }
+    const uint64_t guestKey = CurrentAudioGuestKey();
     std::vector<HmAvAudioPlayer *> avToDelete;
     {
         std::lock_guard<std::mutex> lock(gAvPlayersMutex);
         for (auto it = gAvPlayersByGuest.begin(); it != gAvPlayersByGuest.end(); ) {
             HmAvAudioPlayer *p = it->second;
-            if (!base || !p || p->guestBegin == base) {
+            if (!guestKey || !p || p->guestKey == guestKey) {
                 if (p) {
                     gAvPlayersByOh.erase(p->ohPlayer);
                     avToDelete.push_back(p);
@@ -3050,6 +3253,13 @@ int InstallAudioKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "setCategory:mode:routeSharingPolicy:options:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory4));
             SwizzleInstanceMethod(calls, cls, "setMode:error:", reinterpret_cast<void *>(HookAudioSessionSetMode));
             SwizzleInstanceMethod(calls, cls, "overrideOutputAudioPort:error:", reinterpret_cast<void *>(HookAudioSessionOverridePort));
+            SwizzleInstanceMethod(calls, cls, "recordPermission", reinterpret_cast<void *>(HookAudioSessionRecordPermission));
+            SwizzleInstanceMethod(calls, cls, "requestRecordPermission:", reinterpret_cast<void *>(HookAudioSessionRequestPerm));
+            if (void *appAudioCls = calls.getClass("AVAudioApplication")) {
+                SwizzleInstanceMethod(calls, appAudioCls, "recordPermission", reinterpret_cast<void *>(HookAudioSessionRecordPermission));
+                SwizzleClassMethod(calls, appAudioCls, "requestRecordPermissionWithCompletionHandler:",
+                    reinterpret_cast<void *>(HookAudioSessionRequestPerm));
+            }
             // MediaPlayer's MPVolumeView reads AVAudioSession.sharedInstance.sessionCore during init;
             // since user apps receive HMStubAudioSession (no AVAudioSessionCore _impl ivar), delegate
             // MPVolumeView init to UIView's initWithFrame: to avoid NULL dereference at cache+0x1f60687c.
@@ -3246,6 +3456,44 @@ int InstallAudioKit(GuestSceneCalls &calls)
                 reinterpret_cast<void *>(HookAvAudioPlayerDelegate));
             SwizzleInstanceMethod(calls, avpCls, "setCurrentTime:",
                 reinterpret_cast<void *>(HookAvAudioPlayerSetCurrentTime));
+            SwizzleInstanceMethod(calls, avpCls, "currentTime",
+                reinterpret_cast<void *>(HookAvAudioPlayerCurrentTime));
+            SwizzleInstanceMethod(calls, avpCls, "duration",
+                reinterpret_cast<void *>(HookAvAudioPlayerDuration));
+            SwizzleInstanceMethod(calls, avpCls, "deviceCurrentTime",
+                reinterpret_cast<void *>(HookAvAudioPlayerZeroDouble));
+            SwizzleInstanceMethod(calls, avpCls, "playAtTime:",
+                reinterpret_cast<void *>(HookAvAudioPlayerPlayAtTime));
+            SwizzleInstanceMethod(calls, avpCls, "setVolume:fadeDuration:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetVolumeFade));
+            SwizzleInstanceMethod(calls, avpCls, "setPan:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetPan));
+            SwizzleInstanceMethod(calls, avpCls, "pan",
+                reinterpret_cast<void *>(HookAvAudioPlayerPan));
+            SwizzleInstanceMethod(calls, avpCls, "setEnableRate:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetEnableRate));
+            SwizzleInstanceMethod(calls, avpCls, "enableRate",
+                reinterpret_cast<void *>(HookAvAudioPlayerEnableRate));
+            SwizzleInstanceMethod(calls, avpCls, "setRate:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetRate));
+            SwizzleInstanceMethod(calls, avpCls, "rate",
+                reinterpret_cast<void *>(HookAvAudioPlayerRate));
+            SwizzleInstanceMethod(calls, avpCls, "numberOfChannels",
+                reinterpret_cast<void *>(HookAvAudioPlayerChannels));
+            SwizzleInstanceMethod(calls, avpCls, "setMeteringEnabled:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetMetering));
+            SwizzleInstanceMethod(calls, avpCls, "isMeteringEnabled",
+                reinterpret_cast<void *>(HookAvAudioPlayerMetering));
+            SwizzleInstanceMethod(calls, avpCls, "updateMeters",
+                reinterpret_cast<void *>(HookNoopVoid));
+            SwizzleInstanceMethod(calls, avpCls, "peakPowerForChannel:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSilentPower));
+            SwizzleInstanceMethod(calls, avpCls, "averagePowerForChannel:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSilentPower));
+            SwizzleInstanceMethod(calls, avpCls, "url",
+                reinterpret_cast<void *>(HookAvAudioPlayerNil));
+            SwizzleInstanceMethod(calls, avpCls, "data",
+                reinterpret_cast<void *>(HookAvAudioPlayerNil));
             SwizzleInstanceMethod(calls, avpCls, "dealloc",
                 reinterpret_cast<void *>(HookAvAudioPlayerDealloc));
             ag.avAudioPlayerInstalled = true;
@@ -3254,26 +3502,42 @@ int InstallAudioKit(GuestSceneCalls &calls)
                 "Installed AVAudioPlayer -> OH_AVPlayer bridge");
         }
     }
+    if (!ag.captureDeviceInstalled) {
+        if (void *capCls = calls.getClass("AVCaptureDevice")) {
+            SwizzleClassMethod(calls, capCls, "authorizationStatusForMediaType:",
+                reinterpret_cast<void *>(HookCaptureDeviceAuthStatus));
+            SwizzleClassMethod(calls, capCls, "requestAccessForMediaType:completionHandler:",
+                reinterpret_cast<void *>(HookCaptureDeviceRequestAccess));
+            ag.captureDeviceInstalled = true;
+            ++installed;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "Installed AVCaptureDevice permission bridge");
+        }
+    }
     InstallAudioUnitGotHooks();
 
     // Bind Camera.app's preview layer to the active CAImageQueue slot written
     // by cameracaptured whenever a capture session starts or reconfigures.
-    if (camDiagFirst) {
-        static void *sLastPreviewLayer = nullptr;
+    if (!ag.capturePreviewInstalled) {
+        bool hookedAny = false;
         if (void *sCls = calls.getClass("AVCaptureSession")) {
-            static void (*origHandleNotif)(void *, void *, void *, void *) = nullptr;
-            static GuestSceneCalls sNotifCalls{};
-            sNotifCalls = calls;
+            ag.notifCalls = calls;
             if (void *orig = SwizzleInstanceMethod(calls, sCls, "_handleNotification:payload:", reinterpret_cast<void *>(+[](void *self, void *sel, void *notif, void *payload) {
+                GuestX18Guard guard;
+                auto &st = gAudioGuest.current();
+                auto &sNotifCalls = st.notifCalls;
                 using Utf8Fn = const char *(*)(void *, void *);
                 const char *ns = nullptr;
                 if (notif) {
                     if (auto fn = reinterpret_cast<Utf8Fn>(sNotifCalls.lookup(notif, "UTF8String")))
                         ns = fn(notif, sNotifCalls.selector("UTF8String"));
                 }
-                if (origHandleNotif) origHandleNotif(self, sel, notif, payload);
+                if (st.origHandleNotif) {
+                    SyncCurrentGuestX18();
+                    st.origHandleNotif(self, sel, notif, payload);
+                }
                 if (ns && (strcmp(ns, "DidStartRunning") == 0 || strcmp(ns, "ConfigurationDidBecomeLive") == 0)) {
-                    void *previewLayer = sLastPreviewLayer;
+                    void *previewLayer = st.lastPreviewLayer;
                     if (!previewLayer) {
                         using ArrFn = void *(*)(void *, void *);
                         using CountFn = unsigned long (*)(void *, void *);
@@ -3291,7 +3555,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
                                         if (auto lf = reinterpret_cast<LayerFn>(sNotifCalls.lookup(conn, "videoPreviewLayer"))) {
                                             if (void *pl = lf(conn, sNotifCalls.selector("videoPreviewLayer"))) {
                                                 previewLayer = pl;
-                                                sLastPreviewLayer = pl;
+                                                st.lastPreviewLayer = pl;
                                                 break;
                                             }
                                         }
@@ -3378,16 +3642,28 @@ int InstallAudioKit(GuestSceneCalls &calls)
                         }
                     }
                 }
-            }))) origHandleNotif = reinterpret_cast<decltype(origHandleNotif)>(orig);
+            }))) {
+                ag.origHandleNotif = reinterpret_cast<decltype(ag.origHandleNotif)>(orig);
+                hookedAny = true;
+            }
         }
         if (void *plCls = calls.getClass("AVCaptureVideoPreviewLayer")) {
-            static void (*origDidBecomeVis)(void *, void *, bool) = nullptr;
             if (void *orig = SwizzleInstanceMethod(calls, plCls, "layerDidBecomeVisible:", reinterpret_cast<void *>(+[](void *self, void *sel, bool vis) {
-                if (vis) sLastPreviewLayer = self;
-                if (origDidBecomeVis) origDidBecomeVis(self, sel, vis);
-            }))) origDidBecomeVis = reinterpret_cast<decltype(origDidBecomeVis)>(orig);
+                GuestX18Guard guard;
+                auto &st = gAudioGuest.current();
+                if (vis) st.lastPreviewLayer = self;
+                if (st.origDidBecomeVis) {
+                    SyncCurrentGuestX18();
+                    st.origDidBecomeVis(self, sel, vis);
+                }
+            }))) {
+                ag.origDidBecomeVis = reinterpret_cast<decltype(ag.origDidBecomeVis)>(orig);
+                hookedAny = true;
+            }
         }
+        if (hookedAny) ag.capturePreviewInstalled = true;
     }
+    (void)camDiagFirst;
     return installed;
 }
 

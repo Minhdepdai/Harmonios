@@ -27,6 +27,7 @@
 #endif
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using hm::graphics::CGPoint;
@@ -367,12 +368,33 @@ uint64_t HandleOf(void *obj) {
     return LookupHandle(obj, h, k) ? h : 0;
 }
 
+static uint64_t HashNoCopyBytes(const uint8_t *src, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL ^ static_cast<uint64_t>(len);
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, src + i, sizeof(w));
+        h ^= w;
+        h *= 0x100000001b3ULL;
+    }
+    for (; i < len; ++i) {
+        h ^= src[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
 void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
     if (__builtin_expect(!hasNoCopy || !obj, 1)) return;
     const uint8_t *srcPtr = nullptr;
+    uint8_t *dstPtr = nullptr;
+    uint64_t dstLen = 0;
     uint64_t bufH = 0;
     uint64_t off = 0;
     uint64_t copyLen = 0;
+    uint64_t prevHash = 0;
+    bool syncedOnce = false;
+    bool dirty = true;
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(obj);
@@ -383,13 +405,37 @@ void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
         bufH = it->second.noCopyBufHandle;
         off = it->second.noCopyCopyOffset;
         copyLen = it->second.noCopyCopyLen;
+        dstPtr = reinterpret_cast<uint8_t *>(it->second.noCopyDstPtr);
+        dstLen = it->second.noCopyDstLen;
+        prevHash = it->second.noCopyLastHash;
+        syncedOnce = it->second.noCopySyncedOnce;
+        dirty = it->second.noCopyDirty;
     }
-    uint8_t *dstPtr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
-    const uint64_t dstLen = hm_metal_objc_buffer_length(bufH);
-    if (!dstPtr || off >= dstLen) return;
+    if (!dstPtr || dstLen == 0) {
+        dstPtr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
+        dstLen = hm_metal_objc_buffer_length(bufH);
+        if (!dstPtr || off >= dstLen) return;
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(obj); it != R().handles.end()) {
+            it->second.noCopyDstPtr = dstPtr;
+            it->second.noCopyDstLen = dstLen;
+        }
+    }
+    if (off >= dstLen) return;
     const uint64_t clamped = std::min<uint64_t>(copyLen, dstLen - off);
-    if (clamped > 0) {
-        std::memcpy(dstPtr + off, srcPtr + off, static_cast<size_t>(clamped));
+    if (clamped == 0) return;
+    const uint64_t hash = HashNoCopyBytes(srcPtr + off, static_cast<size_t>(clamped));
+    if (syncedOnce && !dirty && hash == prevHash) {
+        return;
+    }
+    std::memcpy(dstPtr + off, srcPtr + off, static_cast<size_t>(clamped));
+    {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(obj); it != R().handles.end()) {
+            it->second.noCopyLastHash = hash;
+            it->second.noCopySyncedOnce = true;
+            it->second.noCopyDirty = false;
+        }
     }
 }
 
@@ -561,6 +607,7 @@ void FacadeForwardInv(void *, void *, void *) {}
 
 uint64_t RetZeroU64(void *, void *) { return 0; }
 uint64_t RetOneU64(void *, void *) { return 1; }
+uint64_t Ret256U64(void *, void *) { return 256; }
 bool RetFalse(void *, void *) { return false; }
 bool RetTrue(void *, void *) { return true; }
 uint8_t DeviceSupportsMemorylessRenderTargets(void *, void *) {
@@ -571,6 +618,8 @@ void NoOpVoid(void *, void *) {}
 void NoOpObj(void *, void *, void *) {}
 void NoOpU64(void *, void *, uint64_t) {}
 void NoOpU64U64(void *, void *, uint64_t, uint64_t) {}
+void NoOpU64x3(void *, void *, uint64_t, uint64_t, uint64_t) {}
+void NoOpF3(void *, void *, float, float, float) {}
 void NoOpObjU64(void *, void *, void *, uint64_t) {}
 void NoOpObjU64U64(void *, void *, void *, uint64_t, uint64_t) {}
 void NoOpObjU64U64U64(void *, void *, void *, uint64_t, uint64_t, uint64_t) {}
@@ -915,6 +964,30 @@ static void *DeviceNewTextureLayout(void *, void *, void *desc, bool /*isHeapOrB
     return obj;
 }
 
+static void CacheTexInfoOnHandle(void *texObj, uint64_t w, uint64_t h, uint64_t d,
+    uint64_t mips, uint64_t arr, uint64_t samples, uint64_t type, uint64_t fmt,
+    uint32_t usage, uint64_t storage)
+{
+    if (!texObj) return;
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(texObj);
+    if (it == R().handles.end()) return;
+    auto &e = it->second;
+    e.texWidth = w;
+    e.texHeight = h;
+    e.texDepth = std::max<uint64_t>(1, d);
+    e.texMipCount = std::max<uint64_t>(1, mips);
+    e.texArrayLen = std::max<uint64_t>(1, arr);
+    e.texSampleCount = std::max<uint64_t>(1, samples);
+    e.texType = type;
+    e.texFormat = fmt;
+    e.texUsage = usage;
+    e.texStorage = storage;
+    e.texResourceOptions = (storage << 4);
+    e.texAllowGpuOptimized = true;
+    e.texInfoValid = true;
+}
+
 void *DeviceNewTexture(void *self, void *, void *desc) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbResTexUs);
     if (!desc) return nullptr;
@@ -939,7 +1012,9 @@ void *DeviceNewTexture(void *self, void *, void *desc) {
         return nullptr;
     }
     hm_gpu_texture_register(handle, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h), fmt);
-    return MakeFacade(FacadeKind::Texture, handle, self);
+    void *obj = MakeFacade(FacadeKind::Texture, handle, self);
+    CacheTexInfoOnHandle(obj, w, h, d, mips, arr, effSamples, type, fmt, usage, storage);
+    return obj;
 }
 
 uint32_t GuestIOSurfaceGetID(void *surface) {
@@ -985,13 +1060,27 @@ void *DeviceNewTextureWithIOSurface(void *self, void *, void *desc, void *surfac
     }
     hm_gpu_texture_register(handle, sid, static_cast<uint32_t>(w), static_cast<uint32_t>(h), fmt);
     void *obj = MakeFacade(FacadeKind::Texture, handle, self);
-    if (obj && surface) {
-        void *retSurf = Msg<void *>(surface, "retain");
+    if (obj) {
+        void *retSurf = surface ? Msg<void *>(surface, "retain") : nullptr;
         std::lock_guard<std::mutex> lock(R().handleMutex);
         if (auto it = R().handles.find(obj); it != R().handles.end()) {
-            it->second.iosurfaceId = sid;
-            it->second.iosurface = retSurf;
-            it->second.iosurfacePlane = plane;
+            auto &e = it->second;
+            e.iosurfaceId = sid;
+            e.iosurface = retSurf;
+            e.iosurfacePlane = plane;
+            e.texWidth = w;
+            e.texHeight = h;
+            e.texDepth = std::max<uint64_t>(1, d);
+            e.texMipCount = std::max<uint64_t>(1, mips);
+            e.texArrayLen = std::max<uint64_t>(1, arr);
+            e.texSampleCount = std::max<uint64_t>(1, samples);
+            e.texType = type;
+            e.texFormat = fmt;
+            e.texUsage = usage;
+            e.texStorage = storage;
+            e.texResourceOptions = (storage << 4);
+            e.texAllowGpuOptimized = true;
+            e.texInfoValid = true;
         }
     }
     return obj;
@@ -1009,16 +1098,41 @@ void *DeviceNewTextureWithIOSurfaceSliceOptions(void *self, void *cmd, void *des
 
 void *DeviceNewBufferLen(void *self, void *, uint64_t len, uint64_t opts) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbResBufUs);
-    return MakeFacade(FacadeKind::Buffer, hm_metal_objc_device_new_buffer(HandleOf(self), nullptr, len, opts), self);
+    const uint64_t h = hm_metal_objc_device_new_buffer(HandleOf(self), nullptr, len, opts);
+    if (!h) {
+        static std::atomic<uint32_t> s_bufFails {0};
+        const uint32_t n = s_bufFails.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewBufferLen FAILED pid=%{public}u len=%{public}llu opts=0x%{public}llx err=%{public}s",
+                CurrentPid(), (unsigned long long)len, (unsigned long long)opts, LastRustError().c_str());
+        }
+    }
+    return MakeFacade(FacadeKind::Buffer, h, self);
 }
 void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t opts) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbResBufUs);
-    return MakeFacade(FacadeKind::Buffer,
-        hm_metal_objc_device_new_buffer(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, opts), self);
+    const uint64_t h = hm_metal_objc_device_new_buffer(
+        HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, opts);
+    if (!h) {
+        static std::atomic<uint32_t> s_bufBytesFails {0};
+        const uint32_t n = s_bufBytesFails.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewBufferBytes FAILED pid=%{public}u len=%{public}llu opts=0x%{public}llx err=%{public}s",
+                CurrentPid(), (unsigned long long)len, (unsigned long long)opts, LastRustError().c_str());
+        }
+    }
+    return MakeFacade(FacadeKind::Buffer, h, self);
 }
 void *DeviceNewBufferNoCopy(void *self, void *, void *bytes, uint64_t len, uint64_t opts, void *) {
     void *obj = DeviceNewBufferBytes(self, nullptr, bytes, len, opts);
     if (obj && bytes && len > 0) {
+        const uint64_t bufH = HandleOf(obj);
+        void *dstPtr = bufH ? hm_metal_objc_buffer_contents(bufH) : nullptr;
+        const uint64_t dstLen = bufH ? hm_metal_objc_buffer_length(bufH) : 0;
+        const uint64_t initHash = HashNoCopyBytes(
+            reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(len));
         std::lock_guard<std::mutex> lock(R().handleMutex);
         if (auto it = R().handles.find(obj); it != R().handles.end()) {
             it->second.noCopyPtr = bytes;
@@ -1026,7 +1140,15 @@ void *DeviceNewBufferNoCopy(void *self, void *, void *bytes, uint64_t len, uint6
             it->second.noCopyBufHandle = it->second.handle;
             it->second.noCopyCopyOffset = 0;
             it->second.noCopyCopyLen = len;
+            it->second.noCopyDstPtr = dstPtr;
+            it->second.noCopyDstLen = dstLen;
+            it->second.noCopyLastHash = initHash;
+            it->second.noCopySyncedOnce = true;
+            it->second.noCopyDirty = false;
         }
+        // Refresh TLS FastSlot hasNoCopy flag for the newly created buffer.
+        auto &slot = t_fastCache[FastCacheSlot(obj)];
+        if (slot.obj == obj) slot.hasNoCopy = true;
     }
     return obj;
 }
@@ -1058,6 +1180,22 @@ void *DeviceNewLibraryWithData(void *self, void *, void *dispatchData, void **er
     return LoadLibraryFromNSData(self, dispatchData, errorOut);
 }
 
+static bool IsIconServicesAgentProcess() {
+    const auto *guest = hm::probe::CurrentSession().g_activeGuest;
+    if (!guest || !guest->executable) return false;
+    return std::strstr(guest->executable, "iconservicesagent") != nullptr;
+}
+
+static bool AllowCoreImageGpuLibrary() {
+    // Never risk breaking iconservicesagent or fullSimulatorProcess CPU fallback.
+    if (hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
+        IsIconServicesAgentProcess()) {
+        return false;
+    }
+    const char *optIn = std::getenv("HM_COREIMAGE_GPU");
+    return optIn && optIn[0] == '1';
+}
+
 void *DeviceNewLibraryWithURL(void *self, void *, void *url, void **errorOut) {
     if (!url) return nullptr;
     void *pathNs = Msg<void *>(url, "path");
@@ -1065,10 +1203,19 @@ void *DeviceNewLibraryWithURL(void *self, void *, void *url, void **errorOut) {
     // CoreImage's `ci_*.metallib` (MTLLibraryTypeCoreImage) expects Apple's private
     // `_MTLLibrary` C++ internals and faults at +0x28 inside CoreImage when handed a
     // facade library, killing `iconservicesagent` workers and blocking SpringBoard/Settings.
-    // Returning NSError lets CoreImage cleanly fall back to its CPU kernel path.
+    // Returning NSError lets CoreImage cleanly fall back to its CPU kernel path unless
+    // standalone opt-in GPU CoreImage (`HM_COREIMAGE_GPU=1`) is explicitly enabled.
     if (path.find("CoreImage.framework/") != std::string::npos) {
-        if (errorOut) *errorOut = MakeNSError("CoreImage Metal library uses CPU fallback");
-        return nullptr;
+        if (!AllowCoreImageGpuLibrary()) {
+            if (errorOut) *errorOut = MakeNSError("CoreImage Metal library uses CPU fallback");
+            return nullptr;
+        }
+        static std::atomic<bool> s_ciGpuLogged {false};
+        if (!s_ciGpuLogged.exchange(true, std::memory_order_relaxed)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+                "[TUNE] coreimage_gpu_optin=1 allowing CoreImage metallib path=%{public}s pid=%{public}u",
+                path.c_str(), CurrentPid());
+        }
     }
     void *nsDataCls = Cls("NSData");
     void *data = nsDataCls ? Msg<void *>(nsDataCls, "dataWithContentsOfURL:options:error:", url, 0ULL, errorOut) : nullptr;
@@ -1156,14 +1303,56 @@ void *DeviceNewSampler(void *self, void *, void *desc) {
         info.normalized_coordinates = Msg<bool>(desc, "normalizedCoordinates") ? 1 : 0;
         info.max_anisotropy = std::max<uint64_t>(1, Msg<uint64_t>(desc, "maxAnisotropy"));
         info.compare_function = Msg<uint64_t>(desc, "compareFunction");
+        if (Responds(desc, "reductionMode")) {
+            info.reduction_mode = Msg<uint64_t>(desc, "reductionMode");
+        }
+        if (Responds(desc, "supportArgumentBuffers")) {
+            info.support_argument_buffers = Msg<bool>(desc, "supportArgumentBuffers") ? 1 : 0;
+        }
+        if (Responds(desc, "lodAverage")) {
+            info.lod_average = Msg<bool>(desc, "lodAverage") ? 1 : 0;
+        }
         info.lod_min_clamp = Msg<float>(desc, "lodMinClamp");
         info.lod_max_clamp = Msg<float>(desc, "lodMaxClamp");
+        if (!std::isfinite(info.lod_min_clamp) || info.lod_min_clamp < 0.0f) {
+            info.lod_min_clamp = 0.0f;
+        }
+        if (!std::isfinite(info.lod_max_clamp) || info.lod_max_clamp < info.lod_min_clamp) {
+            info.lod_max_clamp = 3.402823466e+38f;
+        }
     } else {
         info.normalized_coordinates = 1;
         info.max_anisotropy = 1;
         info.lod_max_clamp = 3.402823466e+38f;
     }
-    return MakeFacade(FacadeKind::Sampler, hm_metal_objc_device_new_sampler(HandleOf(self), &info), self);
+    uint64_t h = hm_metal_objc_device_new_sampler(HandleOf(self), &info);
+    if (!h) {
+        const std::string firstErr = LastRustError();
+        HmMetalSamplerInfo fallback {};
+        fallback.min_filter = 1; // Linear
+        fallback.mag_filter = 1; // Linear
+        fallback.mip_filter = 0; // NotMipmapped
+        fallback.s_address_mode = 0; // ClampToEdge
+        fallback.t_address_mode = 0;
+        fallback.r_address_mode = 0;
+        fallback.normalized_coordinates = 1;
+        fallback.max_anisotropy = 1;
+        fallback.lod_min_clamp = 0.0f;
+        fallback.lod_max_clamp = 3.402823466e+38f;
+        h = hm_metal_objc_device_new_sampler(HandleOf(self), &fallback);
+        static std::atomic<uint32_t> s_samplerFails {0};
+        const uint32_t n = s_samplerFails.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewSampler FAILED pid=%{public}u min=%{public}llu mag=%{public}llu mip=%{public}llu addr=(%{public}llu,%{public}llu,%{public}llu) aniso=%{public}llu cmp=%{public}llu red=%{public}llu fallbackOk=%{public}d err=%{public}s",
+                CurrentPid(), (unsigned long long)info.min_filter, (unsigned long long)info.mag_filter,
+                (unsigned long long)info.mip_filter, (unsigned long long)info.s_address_mode,
+                (unsigned long long)info.t_address_mode, (unsigned long long)info.r_address_mode,
+                (unsigned long long)info.max_anisotropy, (unsigned long long)info.compare_function,
+                (unsigned long long)info.reduction_mode, h != 0 ? 1 : 0, firstErr.c_str());
+        }
+    }
+    return MakeFacade(FacadeKind::Sampler, h, self);
 }
 
 void *DeviceNewDepthStencil(void *self, void *, void *desc) {
@@ -1184,7 +1373,71 @@ void *DeviceNewDepthStencil(void *self, void *, void *desc) {
         info.has_front_stencil = readStencil(Msg<void *>(desc, "frontFaceStencil"), info.front_stencil) ? 1 : 0;
         info.has_back_stencil = readStencil(Msg<void *>(desc, "backFaceStencil"), info.back_stencil) ? 1 : 0;
     }
-    return MakeFacade(FacadeKind::DepthStencil, hm_metal_objc_device_new_depth_stencil_state(HandleOf(self), &info), self);
+    const uint64_t dsHandle = hm_metal_objc_device_new_depth_stencil_state(HandleOf(self), &info);
+    if (!dsHandle) {
+        static std::atomic<uint32_t> s_dsFails {0};
+        const uint32_t n = s_dsFails.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewDepthStencil FAILED pid=%{public}u cmp=%{public}llu write=%{public}llu err=%{public}s",
+                CurrentPid(), (unsigned long long)info.depth_compare_function,
+                (unsigned long long)info.depth_write_enabled, LastRustError().c_str());
+        }
+    }
+    void *obj = MakeFacade(FacadeKind::DepthStencil, dsHandle, self);
+    if (obj) {
+        auto stencilReads = [](uint64_t has, const HmMetalStencilInfo &s) {
+            if (!has) return false;
+            // MTLCompareFunctionAlways == 7, MTLCompareFunctionNever == 0.
+            if (s.compare_function != 7 && s.compare_function != 0) return true;
+            // Keep(0), Zero(1), Replace(2) do not read existing stencil value;
+            // Increment/Decrement/Invert(3..7) read-modify-write stencil.
+            return (s.stencil_failure_operation >= 3) ||
+                   (s.depth_failure_operation >= 3) ||
+                   (s.depth_stencil_pass_operation >= 3);
+        };
+        auto stencilWrites = [](uint64_t has, const HmMetalStencilInfo &s) {
+            if (!has || s.write_mask == 0) return false;
+            return (s.stencil_failure_operation != 0) ||
+                   (s.depth_failure_operation != 0) ||
+                   (s.depth_stencil_pass_operation != 0);
+        };
+        const bool rDepth = (info.depth_compare_function != 7 && info.depth_compare_function != 0);
+        const bool wDepth = (info.depth_write_enabled != 0);
+        const bool rStencil = stencilReads(info.has_front_stencil, info.front_stencil) ||
+                              stencilReads(info.has_back_stencil, info.back_stencil);
+        const bool wStencil = stencilWrites(info.has_front_stencil, info.front_stencil) ||
+                              stencilWrites(info.has_back_stencil, info.back_stencil);
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(obj); it != R().handles.end()) {
+            it->second.dsReadsDepth = rDepth;
+            it->second.dsWritesDepth = wDepth;
+            it->second.dsReadsStencil = rStencil;
+            it->second.dsWritesStencil = wStencil;
+        }
+    }
+    return obj;
+}
+
+bool DSReadsDepth(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() && it->second.dsReadsDepth;
+}
+bool DSWritesDepth(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() && it->second.dsWritesDepth;
+}
+bool DSReadsStencil(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() && it->second.dsReadsStencil;
+}
+bool DSWritesStencil(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() && it->second.dsWritesStencil;
 }
 
 void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
@@ -1202,8 +1455,10 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     }
     HmMetalColorAttachmentInfo att[8] {};
     if (void *atts = Msg<void *>(desc, "colorAttachments")) {
+        const bool canPeek = Msg<bool>(atts, "respondsToSelector:", Sel("_descriptorAtIndex:"));
+        const char *atIdxSel = canPeek ? "_descriptorAtIndex:" : "objectAtIndexedSubscript:";
         for (uint64_t i = 0; i < 8; ++i) {
-            void *c = Msg<void *>(atts, "objectAtIndexedSubscript:", i);
+            void *c = Msg<void *>(atts, atIdxSel, i);
             if (!c) continue;
             const uint64_t pf = Msg<uint64_t>(c, "pixelFormat");
             if (!pf) continue;
@@ -1222,8 +1477,10 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     std::vector<HmMetalVertexLayoutInfo> layouts;
     if (void *vd = Msg<void *>(desc, "vertexDescriptor")) {
         if (void *aArr = Msg<void *>(vd, "attributes")) {
+            const char *aSel = Responds(aArr, "_descriptorAtIndex:")
+                ? "_descriptorAtIndex:" : "objectAtIndexedSubscript:";
             for (uint64_t i = 0; i < 31; ++i) {
-                void *a = Msg<void *>(aArr, "objectAtIndexedSubscript:", i);
+                void *a = Msg<void *>(aArr, aSel, i);
                 if (!a) continue;
                 const uint64_t fmt = Msg<uint64_t>(a, "format");
                 if (fmt != 0) {
@@ -1232,8 +1489,10 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
             }
         }
         if (void *lArr = Msg<void *>(vd, "layouts")) {
+            const char *lSel = Responds(lArr, "_descriptorAtIndex:")
+                ? "_descriptorAtIndex:" : "objectAtIndexedSubscript:";
             for (uint64_t i = 0; i < 31; ++i) {
-                void *l = Msg<void *>(lArr, "objectAtIndexedSubscript:", i);
+                void *l = Msg<void *>(lArr, lSel, i);
                 if (!l) continue;
                 const uint64_t stride = Msg<uint64_t>(l, "stride");
                 if (stride != 0) {
@@ -1284,8 +1543,12 @@ void *DeviceNewRenderPipeline(void *self, void *, void *desc, void **errorOut) {
     }
     const uint64_t depthFmt = Msg<uint64_t>(desc, "depthAttachmentPixelFormat");
     const uint64_t stencilFmt = Msg<uint64_t>(desc, "stencilAttachmentPixelFormat");
+    uint64_t reqSamples = Msg<uint64_t>(desc, "rasterSampleCount");
+    if (reqSamples == 0 && Msg<bool>(desc, "respondsToSelector:", Sel("sampleCount"))) {
+        reqSamples = Msg<uint64_t>(desc, "sampleCount");
+    }
     const uint64_t samples = ResolveEffectiveSampleCount(
-        HandleOf(self), std::max<uint64_t>(1, Msg<uint64_t>(desc, "rasterSampleCount")));
+        HandleOf(self), std::max<uint64_t>(1, reqSamples));
     uint64_t h = 0;
     {
         ScopedGuestWaitRelease releaseGate(IsBackboardProcess());
@@ -1592,14 +1855,31 @@ void *DeviceNewRenderPipelineOpts(void *self, void *, void *desc, uint64_t, void
 
 void *DeviceNewComputePipelineFn(void *self, void *, void *fn, void **errorOut) {
     const uint64_t fh = HandleOf(fn);
-    if (!fh) return nullptr;
+    if (!fh) {
+        static std::atomic<uint32_t> s_cpMissingFnLogs {0};
+        if (s_cpMissingFnLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewComputePipelineFn missing computeFunction pid=%{public}u fn=%{public}p",
+                CurrentPid(), fn);
+        }
+        if (errorOut) *errorOut = MakeNSError("compute pipeline missing computeFunction");
+        return nullptr;
+    }
     uint64_t h = 0;
     {
         ScopedGuestWaitRelease releaseGate(IsBackboardProcess());
         h = hm_metal_objc_device_new_compute_pipeline(HandleOf(self), fh);
     }
     if (!h) {
-        if (errorOut) *errorOut = MakeNSError(LastRustError());
+        const std::string err = LastRustError();
+        static std::atomic<uint32_t> s_cpFailLogs {0};
+        const uint32_t n = s_cpFailLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+                "DeviceNewComputePipelineFn FAILED pid=%{public}u fnHandle=%{public}llu err=%{public}s",
+                CurrentPid(), (unsigned long long)fh, err.c_str());
+        }
+        if (errorOut) *errorOut = MakeNSError(err);
         return nullptr;
     }
     return MakeFacade(FacadeKind::ComputePipeline, h, self);
@@ -1945,7 +2225,13 @@ void *FunctionVertexAttributes(void *self, void *) {
 // ============================================================================
 uint64_t BufferLength(void *self, void *) { return hm_metal_objc_buffer_length(HandleOf(self)); }
 void *BufferContents(void *self, void *) { return hm_metal_objc_buffer_contents(HandleOf(self)); }
-void BufferDidModifyRange(void *, void *, NSRange) {}
+void BufferDidModifyRange(void *self, void *, NSRange) {
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    if (auto it = R().handles.find(self); it != R().handles.end()) {
+        if (it->second.noCopyPtr) it->second.noCopyDirty = true;
+    }
+}
 
 void CheckBufferGlassSentinel(uint64_t bufHandle, uint64_t texHandle, uint64_t w, uint64_t h, uint64_t offset, uint64_t bpr) {
     if (w != 2 || h != 2 || !bufHandle || !texHandle) return;
@@ -1986,22 +2272,48 @@ void *BufferNewTexture(void *self, void *, void *desc, uint64_t offset, uint64_t
     void *obj = MakeFacade(FacadeKind::Texture, handle, CommonParent(self, nullptr));
     if (obj) {
         void *retBuf = Msg<void *>(self, "retain");
-        std::lock_guard<std::mutex> lock(R().handleMutex);
-        auto bufIt = R().handles.find(self);
-        auto dstIt = R().handles.find(obj);
-        if (dstIt != R().handles.end()) {
-            dstIt->second.parentBuffer = retBuf;
-            dstIt->second.bufferOffset = offset;
-            dstIt->second.bufferBytesPerRow = bpr;
-            if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
-                dstIt->second.noCopyPtr = bufIt->second.noCopyPtr;
-                dstIt->second.noCopyLen = bufIt->second.noCopyLen;
-                dstIt->second.noCopyBufHandle = bufH;
-                dstIt->second.noCopyCopyOffset = offset;
-                const uint64_t avail = bufIt->second.noCopyLen - offset;
-                const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
-                dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+        bool hasNoCopyTex = false;
+        {
+            std::lock_guard<std::mutex> lock(R().handleMutex);
+            auto bufIt = R().handles.find(self);
+            auto dstIt = R().handles.find(obj);
+            if (dstIt != R().handles.end()) {
+                auto &e = dstIt->second;
+                e.parentBuffer = retBuf;
+                e.bufferOffset = offset;
+                e.bufferBytesPerRow = bpr;
+                e.texWidth = w;
+                e.texHeight = h;
+                e.texDepth = std::max<uint64_t>(1, d);
+                e.texMipCount = std::max<uint64_t>(1, mips);
+                e.texArrayLen = std::max<uint64_t>(1, arr);
+                e.texSampleCount = std::max<uint64_t>(1, samples);
+                e.texType = type;
+                e.texFormat = fmt;
+                e.texUsage = usage;
+                e.texStorage = storage;
+                e.texResourceOptions = (storage << 4);
+                e.texAllowGpuOptimized = true;
+                e.texInfoValid = true;
+                if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
+                    e.noCopyPtr = bufIt->second.noCopyPtr;
+                    e.noCopyLen = bufIt->second.noCopyLen;
+                    e.noCopyBufHandle = bufH;
+                    e.noCopyCopyOffset = offset;
+                    const uint64_t avail = bufIt->second.noCopyLen - offset;
+                    const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
+                    e.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+                    e.noCopyDstPtr = bufIt->second.noCopyDstPtr;
+                    e.noCopyDstLen = bufIt->second.noCopyDstLen;
+                    e.noCopySyncedOnce = false;
+                    e.noCopyDirty = true;
+                    hasNoCopyTex = (e.noCopyCopyLen > 0);
+                }
             }
+        }
+        if (hasNoCopyTex) {
+            auto &slot = t_fastCache[FastCacheSlot(obj)];
+            if (slot.obj == obj) slot.hasNoCopy = true;
         }
     }
     return obj;
@@ -2021,29 +2333,102 @@ void *BufferNewLinearTexture(void *self, void *, void *desc, uint64_t offset, ui
     void *obj = MakeFacade(FacadeKind::Texture, handle, CommonParent(self, nullptr));
     if (obj) {
         void *retBuf = Msg<void *>(self, "retain");
-        std::lock_guard<std::mutex> lock(R().handleMutex);
-        auto bufIt = R().handles.find(self);
-        auto dstIt = R().handles.find(obj);
-        if (dstIt != R().handles.end()) {
-            dstIt->second.parentBuffer = retBuf;
-            dstIt->second.bufferOffset = offset;
-            dstIt->second.bufferBytesPerRow = bpr;
-            if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
-                dstIt->second.noCopyPtr = bufIt->second.noCopyPtr;
-                dstIt->second.noCopyLen = bufIt->second.noCopyLen;
-                dstIt->second.noCopyBufHandle = bufH;
-                dstIt->second.noCopyCopyOffset = offset;
-                const uint64_t avail = bufIt->second.noCopyLen - offset;
-                const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
-                dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+        bool hasNoCopyTex = false;
+        {
+            std::lock_guard<std::mutex> lock(R().handleMutex);
+            auto bufIt = R().handles.find(self);
+            auto dstIt = R().handles.find(obj);
+            if (dstIt != R().handles.end()) {
+                auto &e = dstIt->second;
+                e.parentBuffer = retBuf;
+                e.bufferOffset = offset;
+                e.bufferBytesPerRow = bpr;
+                e.texWidth = w;
+                e.texHeight = h;
+                e.texDepth = std::max<uint64_t>(1, d);
+                e.texMipCount = std::max<uint64_t>(1, mips);
+                e.texArrayLen = std::max<uint64_t>(1, arr);
+                e.texSampleCount = std::max<uint64_t>(1, samples);
+                e.texType = type;
+                e.texFormat = fmt;
+                e.texUsage = usage;
+                e.texStorage = storage;
+                e.texResourceOptions = (storage << 4);
+                e.texAllowGpuOptimized = true;
+                e.texInfoValid = true;
+                if (bufIt != R().handles.end() && bufIt->second.noCopyPtr && bufIt->second.noCopyLen > offset) {
+                    e.noCopyPtr = bufIt->second.noCopyPtr;
+                    e.noCopyLen = bufIt->second.noCopyLen;
+                    e.noCopyBufHandle = bufH;
+                    e.noCopyCopyOffset = offset;
+                    const uint64_t avail = bufIt->second.noCopyLen - offset;
+                    const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
+                    e.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+                    e.noCopyDstPtr = bufIt->second.noCopyDstPtr;
+                    e.noCopyDstLen = bufIt->second.noCopyDstLen;
+                    e.noCopySyncedOnce = false;
+                    e.noCopyDirty = true;
+                    hasNoCopyTex = (e.noCopyCopyLen > 0);
+                }
             }
+        }
+        if (hasNoCopyTex) {
+            auto &slot = t_fastCache[FastCacheSlot(obj)];
+            if (slot.obj == obj) slot.hasNoCopy = true;
         }
     }
     return obj;
 }
 
 bool GetTexInfo(void *self, HmMetalTextureInfo &out) {
-    return hm_metal_objc_texture_info(HandleOf(self), &out) == 0;
+    if (!self) return false;
+    {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto it = R().handles.find(self);
+        if (it != R().handles.end() && it->second.texInfoValid) {
+            const auto &e = it->second;
+            out.device_registry_id = e.texDeviceRegistryId;
+            out.pixel_format = e.texFormat;
+            out.texture_type = e.texType;
+            out.width = e.texWidth;
+            out.height = e.texHeight;
+            out.depth = e.texDepth;
+            out.mipmap_level_count = e.texMipCount;
+            out.array_length = e.texArrayLen;
+            out.sample_count = e.texSampleCount;
+            out.usage = e.texUsage;
+            out.storage_mode = e.texStorage;
+            out.cpu_cache_mode = e.texCpuCacheMode;
+            out.hazard_tracking_mode = e.texHazardTrackingMode;
+            out.resource_options = e.texResourceOptions;
+            out.allow_gpu_optimized_contents = e.texAllowGpuOptimized ? 1 : 0;
+            return true;
+        }
+    }
+    if (hm_metal_objc_texture_info(HandleOf(self), &out) != 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (auto it = R().handles.find(self); it != R().handles.end()) {
+            auto &e = it->second;
+            e.texDeviceRegistryId = out.device_registry_id;
+            e.texFormat = out.pixel_format;
+            e.texType = out.texture_type;
+            e.texWidth = out.width;
+            e.texHeight = out.height;
+            e.texDepth = out.depth;
+            e.texMipCount = out.mipmap_level_count;
+            e.texArrayLen = out.array_length;
+            e.texSampleCount = out.sample_count;
+            e.texUsage = out.usage;
+            e.texStorage = out.storage_mode;
+            e.texCpuCacheMode = out.cpu_cache_mode;
+            e.texHazardTrackingMode = out.hazard_tracking_mode;
+            e.texResourceOptions = out.resource_options;
+            e.texAllowGpuOptimized = (out.allow_gpu_optimized_contents != 0);
+            e.texInfoValid = true;
+        }
+    }
+    return true;
 }
 
 uint64_t TexWidth(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.width : 0; }
@@ -2056,6 +2441,34 @@ uint64_t TexType(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s
 uint64_t TexFormat(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.pixel_format : 0; }
 uint64_t TexUsage(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.usage : 0; }
 uint64_t TexStorage(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.storage_mode : 0; }
+uint64_t TexCpuCacheMode(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.cpu_cache_mode : 0; }
+uint64_t TexHazardTrackingMode(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.hazard_tracking_mode : 0; }
+uint64_t TexResourceOptions(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? i.resource_options : 0; }
+bool TexAllowGpuOptimized(void *s, void *) { HmMetalTextureInfo i {}; return GetTexInfo(s, i) ? (i.allow_gpu_optimized_contents != 0) : true; }
+uint64_t TexProtectionOptions(void *s, void *) { return hm_metal_objc_texture_protection_options(HandleOf(s)); }
+uint64_t TexAllocatedSize(void *s, void *) {
+    HmMetalTextureInfo i {};
+    if (!GetTexInfo(s, i)) return 0;
+    uint64_t bw = 1, bh = 1, bpb = 4;
+    PixelFormatBlockInfo(i.pixel_format, bw, bh, bpb);
+    const uint64_t bx = (std::max<uint64_t>(1, i.width) + bw - 1) / bw;
+    const uint64_t by = (std::max<uint64_t>(1, i.height) + bh - 1) / bh;
+    const uint64_t d = std::max<uint64_t>(1, i.depth);
+    const uint64_t arr = std::max<uint64_t>(1, i.array_length);
+    const uint64_t smp = std::max<uint64_t>(1, i.sample_count);
+    return bx * by * bpb * d * arr * smp;
+}
+MTLResourceID TexGpuResourceID(void *s, void *) { return {HandleOf(s)}; }
+uint64_t TexParentRelativeLevel(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.parentRelativeLevel : 0;
+}
+uint64_t TexParentRelativeSlice(void *self, void *) {
+    std::lock_guard<std::mutex> lock(R().handleMutex);
+    auto it = R().handles.find(self);
+    return it != R().handles.end() ? it->second.parentRelativeSlice : 0;
+}
 uint64_t TexPurgeable(void *, void *, uint64_t st) { return st == 1 ? 2 : st; }
 void *TexIOSurface(void *self, void *) {
     std::lock_guard<std::mutex> lock(R().handleMutex);
@@ -2099,43 +2512,61 @@ MTLTextureSwizzleChannels TexSwizzle(void *self, void *) {
     return {uint8_t(s & 0xFF), uint8_t((s >> 8) & 0xFF), uint8_t((s >> 16) & 0xFF), uint8_t((s >> 24) & 0xFF)};
 }
 
-void *WrapTexView(void *self, uint64_t viewHandle) {
+void *WrapTexView(void *self, uint64_t viewHandle, uint64_t relLevel = 0, uint64_t relSlice = 0) {
     if (!viewHandle) return nullptr;
     const uint64_t parentHandle = HandleOf(self);
     hm_gpu_texture_inherit_view(parentHandle, viewHandle);
     void *obj = MakeFacade(FacadeKind::Texture, viewHandle, CommonParent(self, nullptr));
     if (obj) {
         void *retParent = Msg<void *>(self, "retain");
-        std::lock_guard<std::mutex> lock(R().handleMutex);
-        auto srcIt = R().handles.find(self);
-        auto dstIt = R().handles.find(obj);
-        if (srcIt != R().handles.end() && dstIt != R().handles.end()) {
-            dstIt->second.parentTexture = retParent;
-            dstIt->second.iosurfaceId = srcIt->second.iosurfaceId;
-            dstIt->second.iosurface = srcIt->second.iosurface ? Msg<void *>(srcIt->second.iosurface, "retain") : nullptr;
-            dstIt->second.iosurfacePlane = srcIt->second.iosurfacePlane;
-            dstIt->second.noCopyPtr = srcIt->second.noCopyPtr;
-            dstIt->second.noCopyLen = srcIt->second.noCopyLen;
-            dstIt->second.noCopyBufHandle = srcIt->second.noCopyBufHandle;
-            dstIt->second.noCopyCopyOffset = srcIt->second.noCopyCopyOffset;
-            dstIt->second.noCopyCopyLen = srcIt->second.noCopyCopyLen;
+        bool hasNoCopyView = false;
+        {
+            std::lock_guard<std::mutex> lock(R().handleMutex);
+            auto srcIt = R().handles.find(self);
+            auto dstIt = R().handles.find(obj);
+            if (srcIt != R().handles.end() && dstIt != R().handles.end()) {
+                dstIt->second.parentTexture = retParent;
+                dstIt->second.parentRelativeLevel = srcIt->second.parentRelativeLevel + relLevel;
+                dstIt->second.parentRelativeSlice = srcIt->second.parentRelativeSlice + relSlice;
+                dstIt->second.geometry = srcIt->second.geometry;
+                dstIt->second.iosurfaceId = srcIt->second.iosurfaceId;
+                dstIt->second.iosurface = srcIt->second.iosurface ? Msg<void *>(srcIt->second.iosurface, "retain") : nullptr;
+                dstIt->second.iosurfacePlane = srcIt->second.iosurfacePlane;
+                dstIt->second.noCopyPtr = srcIt->second.noCopyPtr;
+                dstIt->second.noCopyLen = srcIt->second.noCopyLen;
+                dstIt->second.noCopyBufHandle = srcIt->second.noCopyBufHandle;
+                dstIt->second.noCopyCopyOffset = srcIt->second.noCopyCopyOffset;
+                dstIt->second.noCopyCopyLen = srcIt->second.noCopyCopyLen;
+                dstIt->second.noCopyDstPtr = srcIt->second.noCopyDstPtr;
+                dstIt->second.noCopyDstLen = srcIt->second.noCopyDstLen;
+                dstIt->second.noCopySyncedOnce = false;
+                dstIt->second.noCopyDirty = true;
+                hasNoCopyView = (dstIt->second.noCopyPtr != nullptr &&
+                    dstIt->second.noCopyBufHandle != 0 && dstIt->second.noCopyCopyLen > 0);
+            }
+        }
+        if (hasNoCopyView) {
+            auto &slot = t_fastCache[FastCacheSlot(obj)];
+            if (slot.obj == obj) slot.hasNoCopy = true;
         }
     }
     return obj;
 }
 
 void *TexNewViewFmt(void *self, void *, uint64_t fmt) {
-    return WrapTexView(self, hm_metal_objc_texture_new_view(HandleOf(self), fmt));
+    return WrapTexView(self, hm_metal_objc_texture_new_view(HandleOf(self), fmt), 0, 0);
 }
 void *TexNewViewRange(void *self, void *, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices) {
     return WrapTexView(self, hm_metal_objc_texture_new_view_range(
-        HandleOf(self), fmt, type, levels.location, levels.length, slices.location, slices.length));
+        HandleOf(self), fmt, type, levels.location, levels.length, slices.location, slices.length),
+        levels.location, slices.location);
 }
 void *TexNewViewSwizzle(void *self, void *, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices,
     MTLTextureSwizzleChannels swiz)
 {
     return WrapTexView(self, hm_metal_objc_texture_new_view_swizzle(
-        HandleOf(self), fmt, type, levels.location, levels.length, slices.location, slices.length, PackSwizzle(swiz)));
+        HandleOf(self), fmt, type, levels.location, levels.length, slices.location, slices.length, PackSwizzle(swiz)),
+        levels.location, slices.location);
 }
 
 static size_t ComputeRegionByteLen(void *texObj, const MTLRegion &r, uint64_t bpr, uint64_t bpi) {
@@ -2206,7 +2637,19 @@ void TexGetBytesSlice(void *self, void *, void *out, uint64_t bpr, uint64_t bpi,
     if (!out) return;
     const size_t len = ComputeRegionByteLen(self, r, bpr, bpi);
     HmMetalRegion reg {r.origin.x, r.origin.y, r.origin.z, r.size.width, r.size.height, r.size.depth};
-    hm_metal_objc_texture_get_bytes(HandleOf(self), out, len, bpr, bpi, &reg, level, slice);
+    const int32_t rc = hm_metal_objc_texture_get_bytes(HandleOf(self), out, len, bpr, bpi, &reg, level, slice);
+    if (rc != 0) {
+        static std::atomic<uint32_t> s_getBytesFails {0};
+        const uint32_t n = s_getBytesFails.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "TexGetBytes FAILED rc=%{public}d pid=%{public}u storage=%{public}llu fmt=%{public}llu size=%{public}llux%{public}llu bpr=%{public}llu len=%{public}zu err=%{public}s",
+                rc, CurrentPid(), (unsigned long long)TexStorage(self, nullptr),
+                (unsigned long long)TexFormat(self, nullptr),
+                (unsigned long long)r.size.width, (unsigned long long)r.size.height,
+                (unsigned long long)bpr, len, LastRustError().c_str());
+        }
+    }
 }
 void TexGetBytes(void *self, void *, void *out, uint64_t bpr, MTLRegion r, uint64_t level) {
     TexGetBytesSlice(self, nullptr, out, bpr, 0, r, level, 0);
@@ -2281,7 +2724,8 @@ void BoostCurrentThreadQoS(uint32_t pid) {
     thread_local bool s_boosted = false;
     if (s_boosted) return;
     const uint32_t bbPid = g_backboardPid.load(std::memory_order_relaxed);
-    const bool isCompositor = (bbPid != 0 && pid == bbPid) || pid == 25;
+    const bool isStandalone = !hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire);
+    const bool isCompositor = isStandalone || (bbPid != 0 && pid == bbPid) || pid == 25;
     bool isInteractiveUserApp = false;
     if (!isCompositor) {
         const auto &argv = hm::probe::CurrentSession().customArgv;
@@ -2362,7 +2806,10 @@ void CBCommit(void *self, void *) {
     // `addCompletedHandler:` or `presentDrawable:` without calling `waitUntilCompleted`.
     // Wait for GPU completion before invoking completion handlers or `-[CAMetalDrawable present]`
     // so backboardd/CARenderServer always composites finished IOSurface pixels.
-    if ((hasCompHandler || hasPresentDrawables) && !isBb) {
+    const bool inStandaloneCaRender =
+        !hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) &&
+        R().layerTarget.busy.load(std::memory_order_relaxed);
+    if ((hasCompHandler || hasPresentDrawables) && !isBb && !inStandaloneCaRender) {
         const auto t0 = std::chrono::steady_clock::now();
         {
             ScopedGuestWaitRelease releaseGate(false);
@@ -2462,12 +2909,78 @@ bool DrainReadyCommandBuffers() {
         }
         if (needRel) MsgVoid(cb, "release");
     }
-    return true;
+    return n > 0;
 }
 
 // ============================================================================
-// MTLRenderCommandEncoder (100% Rust State Tracking & Glass Batch Flush!)
+// MTLRenderCommandEncoder (TLS State Dedup + Rust Glass Batch Flush!)
 // ============================================================================
+static std::atomic<bool> g_anyGlassRegistered {false};
+static inline bool HasAnyGlassFast() {
+    return g_anyGlassRegistered.load(std::memory_order_acquire);
+}
+
+thread_local void *t_activePartialTarget = nullptr;
+
+struct TlsActiveEncoder {
+    RendererSessionState *session = nullptr;
+    void *encObj = nullptr;
+    uint64_t encHandle = 0;
+    bool glassTracked = false;
+    RenderGeometry geometry {};
+    bool hasPipeline = false;
+    uint64_t pipeline = 0;
+    bool hasDepthStencil = false;
+    uint64_t depthStencil = 0;
+    bool hasCullMode = false;
+    uint64_t cullMode = 0;
+    bool hasFrontFace = false;
+    uint64_t frontFace = 0;
+    bool hasTriFill = false;
+    uint64_t triFill = 0;
+    bool hasDepthClip = false;
+    uint64_t depthClip = 0;
+    bool hasStencilRef = false;
+    uint32_t stencilFront = 0, stencilBack = 0;
+    bool hasBlendColor = false;
+    float blendR = 0.0f, blendG = 0.0f, blendB = 0.0f, blendA = 0.0f;
+    bool hasViewport = false;
+    MTLViewport viewport {};
+    bool hasScissor = false;
+    MTLScissorRect scissor {};
+    std::array<uint64_t, 16> vSamp {};
+    std::array<bool, 16> vSampSet {};
+    std::array<uint64_t, 16> fSamp {};
+    std::array<bool, 16> fSampSet {};
+    std::array<uint64_t, 16> vTex {};
+    std::array<bool, 16> vTexSet {};
+    std::array<uint64_t, 16> fTex {};
+    std::array<bool, 16> fTexSet {};
+};
+thread_local TlsActiveEncoder t_activeEnc {};
+
+inline void ResetTlsActiveEncoder(RendererSessionState *sess, void *encObj, uint64_t encHandle,
+    const RenderGeometry &geom)
+{
+    t_activeEnc = {};
+    t_activeEnc.session = sess;
+    t_activeEnc.encObj = encObj;
+    t_activeEnc.encHandle = encHandle;
+    t_activeEnc.geometry = geom;
+}
+
+inline void ClearTlsActiveEncoder(void *encObj = nullptr) {
+    if (!encObj || t_activeEnc.encObj == encObj) {
+        t_activeEnc.encObj = nullptr;
+        t_activeEnc.encHandle = 0;
+        t_activeEnc.glassTracked = false;
+    }
+}
+
+inline bool MatchTlsActiveEncoder(void *self, uint64_t eh) {
+    return t_activeEnc.session == &R() && t_activeEnc.encObj == self && t_activeEnc.encHandle == eh;
+}
+
 void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
     if (!act.swapped) return;
     static std::atomic<uint32_t> s_swapLogs {0};
@@ -2476,16 +2989,26 @@ void ApplyEncoderSwap(void *encFacade, const HmGpuDrawAction &act) {
             "GlassBatch swapped enc=%{public}llu cmd=%{public}llu pid=%{public}u",
             (unsigned long long)act.new_enc_handle, (unsigned long long)act.new_cmd_handle, CurrentPid());
     }
-    std::lock_guard<std::mutex> lock(R().handleMutex);
-    auto ef = R().handles.find(encFacade);
-    if (ef != R().handles.end()) {
-        void *cbFacade = ef->second.parent;
-        ef->second.handle = act.new_enc_handle;
-        if (cbFacade) {
-            if (auto cf = R().handles.find(cbFacade); cf != R().handles.end()) {
-                cf->second.handle = act.new_cmd_handle;
+    RenderGeometry prevGeom {};
+    {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto ef = R().handles.find(encFacade);
+        if (ef != R().handles.end()) {
+            void *cbFacade = ef->second.parent;
+            prevGeom = ef->second.geometry;
+            ef->second.handle = act.new_enc_handle;
+            if (cbFacade) {
+                if (auto cf = R().handles.find(cbFacade); cf != R().handles.end()) {
+                    cf->second.handle = act.new_cmd_handle;
+                }
             }
         }
+    }
+    if (act.new_enc_handle) {
+        ResetTlsActiveEncoder(&R(), encFacade, act.new_enc_handle, prevGeom);
+        t_activeEnc.glassTracked = true;
+    } else {
+        ClearTlsActiveEncoder(encFacade);
     }
     InvalidateHandleCache();
 }
@@ -2497,6 +3020,13 @@ inline Ret MsgFast(MsgSendFn msgSend, void *obj, void *sel, Args... args) {
     if (!obj || !sel || !msgSend) return Ret{};
     auto fn = reinterpret_cast<Ret (*)(void *, void *, Args...)>(msgSend);
     return fn(obj, sel, args...);
+}
+
+template <typename... Args>
+inline void MsgFastVoid(MsgSendFn msgSend, void *obj, void *sel, Args... args) {
+    if (!obj || !sel || !msgSend) return;
+    auto fn = reinterpret_cast<void (*)(void *, void *, Args...)>(msgSend);
+    fn(obj, sel, args...);
 }
 
 void *CBRenderEncoder(void *self, void *, void *desc) {
@@ -2542,10 +3072,9 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     // Batch all guest ObjC descriptor reads under a single x18 sync pair
     // instead of ~70 SyncCurrentGuestX18() calls per render pass.
     hm::probe::SyncCurrentGuestX18();
+    void *color0Tex = nullptr;
+    void *color0ResolveTex = nullptr;
     if (void *atts = MsgFast<void *>(msgSend, desc, rs.colorAttachments)) {
-        // Use Apple's non-allocating `_descriptorAtIndex:` peek when available
-        // so unused color slots 1..7 return nil without lazily allocating 7 ObjC
-        // MTLRenderPassColorAttachmentDescriptorInternal objects per pass.
         static thread_local void *t_peekAttsCls = nullptr;
         static thread_local bool t_peekSupported = false;
         void *attsCls = MsgFast<void *>(msgSend, atts, rs.cls);
@@ -2560,6 +3089,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
             void *tex = MsgFast<void *>(msgSend, c, rs.texture);
             const uint64_t th = HandleOf(tex);
             if (!th) continue;
+            if (i == 0) color0Tex = tex;
             info.colors[i].base.texture = th;
             info.colors[i].base.level = MsgFast<uint64_t>(msgSend, c, rs.level);
             info.colors[i].base.slice = MsgFast<uint64_t>(msgSend, c, rs.slice);
@@ -2573,6 +3103,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
             info.colors[i].base.clear_alpha = cc.alpha;
             hm_gpu_cb_note_texture_write(cbHandle, th);
             if (void *rt = MsgFast<void *>(msgSend, c, rs.resolveTexture)) {
+                if (i == 0) color0ResolveTex = rt;
                 const uint64_t rth = HandleOf(rt);
                 info.colors[i].resolve_texture = rth;
                 info.colors[i].resolve_level = MsgFast<uint64_t>(msgSend, c, rs.resolveLevel);
@@ -2587,11 +3118,15 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
             info.depth.texture = th;
             info.depth.level = MsgFast<uint64_t>(msgSend, da, rs.level);
             info.depth.slice = MsgFast<uint64_t>(msgSend, da, rs.slice);
+            info.depth.depth_plane = MsgFast<uint64_t>(msgSend, da, rs.depthPlane);
             info.depth.load_action = MsgFast<uint64_t>(msgSend, da, rs.loadAction);
             info.depth.store_action = MsgFast<uint64_t>(msgSend, da, rs.storeAction);
             info.depth.clear_depth = MsgFast<double>(msgSend, da, rs.clearDepth);
             if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, da, rs.resolveTexture))) {
                 info.depth.resolve_texture = rth;
+                info.depth.resolve_level = MsgFast<uint64_t>(msgSend, da, rs.resolveLevel);
+                info.depth.resolve_slice = MsgFast<uint64_t>(msgSend, da, rs.resolveSlice);
+                info.depth.resolve_depth_plane = MsgFast<uint64_t>(msgSend, da, rs.resolveDepthPlane);
             }
         }
     }
@@ -2600,11 +3135,15 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
             info.stencil.texture = th;
             info.stencil.level = MsgFast<uint64_t>(msgSend, sa, rs.level);
             info.stencil.slice = MsgFast<uint64_t>(msgSend, sa, rs.slice);
+            info.stencil.depth_plane = MsgFast<uint64_t>(msgSend, sa, rs.depthPlane);
             info.stencil.load_action = MsgFast<uint64_t>(msgSend, sa, rs.loadAction);
             info.stencil.store_action = MsgFast<uint64_t>(msgSend, sa, rs.storeAction);
             info.stencil.clear_stencil = MsgFast<uint32_t>(msgSend, sa, rs.clearStencil);
             if (uint64_t rth = HandleOf(MsgFast<void *>(msgSend, sa, rs.resolveTexture))) {
                 info.stencil.resolve_texture = rth;
+                info.stencil.resolve_level = MsgFast<uint64_t>(msgSend, sa, rs.resolveLevel);
+                info.stencil.resolve_slice = MsgFast<uint64_t>(msgSend, sa, rs.resolveSlice);
+                info.stencil.resolve_depth_plane = MsgFast<uint64_t>(msgSend, sa, rs.resolveDepthPlane);
             }
         }
     }
@@ -2616,6 +3155,35 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     info.default_raster_sample_count = reqDefSamples
         ? ResolveEffectiveSampleCount(0, reqDefSamples)
         : 0;
+
+    RenderGeometry targetGeom {};
+    if (__builtin_expect((color0Tex != nullptr || color0ResolveTex != nullptr) && R().layerTarget.texture != nullptr, 0)) {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        if (color0Tex) {
+            auto texIt = R().handles.find(color0Tex);
+            if (texIt != R().handles.end()) targetGeom = texIt->second.geometry;
+        }
+        if ((targetGeom.width == 0 || targetGeom.height == 0) && color0ResolveTex) {
+            auto resIt = R().handles.find(color0ResolveTex);
+            if (resIt != R().handles.end()) targetGeom = resIt->second.geometry;
+        }
+    }
+    // Expand logical renderTargetWidth/Height to physical target dimensions so Vulkan renderArea
+    // never clips scaled standalone CARenderer output.
+    if (targetGeom.width && targetGeom.height) {
+        if (info.render_target_width > 0 && info.render_target_width < targetGeom.width) {
+            info.render_target_width = targetGeom.width;
+        }
+        if (info.render_target_height > 0 && info.render_target_height < targetGeom.height) {
+            info.render_target_height = targetGeom.height;
+        }
+    }
+    // Preserve untouched pixels on partial dirty-rect CARenderer passes.
+    if (__builtin_expect(t_activePartialTarget != nullptr &&
+            (color0Tex == t_activePartialTarget || color0ResolveTex == t_activePartialTarget) &&
+            info.colors[0].base.load_action == 0 /* MTLLoadActionDontCare */, 0)) {
+        info.colors[0].base.load_action = 1 /* MTLLoadActionLoad */;
+    }
 
     uint64_t encH = 0;
     {
@@ -2634,18 +3202,163 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
     }
     RecordGpuPidPass(curPid);
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
+    if (facade) {
+        if (targetGeom.width && targetGeom.height) {
+            std::lock_guard<std::mutex> lock(R().handleMutex);
+            if (auto encIt = R().handles.find(facade); encIt != R().handles.end()) {
+                encIt->second.geometry = targetGeom;
+            }
+        }
+        ResetTlsActiveEncoder(&R(), facade, encH, targetGeom);
+        if (__builtin_expect(HasAnyGlassFast(), 0)) {
+            void *queueObj = CommonParent(self, nullptr);
+            void *devObj = queueObj ? CommonParent(queueObj, nullptr) : R().defaultDevice;
+            if (!devObj) devObj = R().defaultDevice;
+            const uint64_t targetTexH = info.colors[0].resolve_texture
+                ? info.colors[0].resolve_texture : info.colors[0].base.texture;
+            hm_gpu_encoder_begin(reinterpret_cast<uintptr_t>(facade), curPid,
+                HandleOf(devObj), HandleOf(queueObj), cbHandle, targetTexH, &info);
+            t_activeEnc.glassTracked = true;
+        }
+    }
     return Autorelease(facade);
 }
 
 void EncSetPipeline(void *self, void *, void *pipe) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_pipeline(HandleOf(self), HandleOf(pipe));
+    const uint64_t eh = HandleOf(self);
+    const uint64_t ph = HandleOf(pipe);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasPipeline && t_activeEnc.pipeline == ph) return;
+        t_activeEnc.hasPipeline = true;
+        t_activeEnc.pipeline = ph;
+    }
+    hm_metal_objc_encoder_set_pipeline(eh, ph);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_pipeline(reinterpret_cast<uintptr_t>(self), ph);
+    }
 }
 void EncSetViewport(void *self, void *, MTLViewport v) {
-    hm_metal_objc_encoder_set_viewport(HandleOf(self), v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+    const uint64_t eh = HandleOf(self);
+    const bool tlsHit = MatchTlsActiveEncoder(self, eh);
+    RenderGeometry geometry {};
+    if (tlsHit) {
+        geometry = t_activeEnc.geometry;
+    } else if (__builtin_expect(R().layerTarget.texture != nullptr, 0)) {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto found = R().handles.find(self);
+        if (found != R().handles.end()) geometry = found->second.geometry;
+    }
+    if (geometry.width && geometry.height &&
+            (geometry.scaleX > 1.01 || geometry.scaleY > 1.01)) {
+        const double logicalW = static_cast<double>(geometry.width) / geometry.scaleX;
+        const double logicalH = static_cast<double>(geometry.height) / geometry.scaleY;
+        // Only scale logical-point viewports; do not double-scale viewports already in physical pixels.
+        if (v.originX + v.width <= logicalW + 2.0 && v.originY + v.height <= logicalH + 2.0) {
+            v.originX *= geometry.scaleX;
+            v.originY *= geometry.scaleY;
+            v.width *= geometry.scaleX;
+            v.height *= geometry.scaleY;
+            if (v.originX == 0.0 && v.originY == 0.0) {
+                if (v.width < geometry.width &&
+                        geometry.width - v.width <= geometry.scaleX) {
+                    v.width = geometry.width;
+                }
+                if (v.height < geometry.height &&
+                        geometry.height - v.height <= geometry.scaleY) {
+                    v.height = geometry.height;
+                }
+            }
+        }
+    }
+    if (tlsHit) {
+        if (t_activeEnc.hasViewport &&
+            t_activeEnc.viewport.originX == v.originX &&
+            t_activeEnc.viewport.originY == v.originY &&
+            t_activeEnc.viewport.width == v.width &&
+            t_activeEnc.viewport.height == v.height &&
+            t_activeEnc.viewport.znear == v.znear &&
+            t_activeEnc.viewport.zfar == v.zfar) {
+            return;
+        }
+        t_activeEnc.hasViewport = true;
+        t_activeEnc.viewport = v;
+    }
+    hm_metal_objc_encoder_set_viewport(eh, v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_viewport(reinterpret_cast<uintptr_t>(self),
+            v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+    }
+}
+void EncSetViewports(void *self, void *, const MTLViewport *vps, uint64_t count) {
+    if (vps && count > 0) EncSetViewport(self, nullptr, vps[0]);
 }
 void EncSetScissor(void *self, void *, MTLScissorRect r) {
-    hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height);
+    const uint64_t eh = HandleOf(self);
+    const bool tlsHit = MatchTlsActiveEncoder(self, eh);
+    RenderGeometry geometry {};
+    if (tlsHit) {
+        geometry = t_activeEnc.geometry;
+    } else if (__builtin_expect(R().layerTarget.texture != nullptr, 0)) {
+        std::lock_guard<std::mutex> lock(R().handleMutex);
+        auto found = R().handles.find(self);
+        if (found != R().handles.end()) geometry = found->second.geometry;
+    }
+    if (geometry.width && geometry.height) {
+        if (geometry.scaleX > 1.01 || geometry.scaleY > 1.01) {
+            const double logicalW = static_cast<double>(geometry.width) / geometry.scaleX;
+            const double logicalH = static_cast<double>(geometry.height) / geometry.scaleY;
+            if (double(r.x) + double(r.width) <= logicalW + 2.0 &&
+                    double(r.y) + double(r.height) <= logicalH + 2.0) {
+                const auto clip = [](double value, uint32_t extent) {
+                    return std::max(0.0, std::min(value, static_cast<double>(extent)));
+                };
+                const double x = clip(std::floor(r.x * geometry.scaleX), geometry.width);
+                const double y = clip(std::floor(r.y * geometry.scaleY), geometry.height);
+                double right = clip(std::ceil((double(r.x) + r.width) * geometry.scaleX), geometry.width);
+                double bottom = clip(std::ceil((double(r.y) + r.height) * geometry.scaleY), geometry.height);
+                // Snap full-extent logical scissors to full physical extent so fractional
+                // logical dimensions (e.g. 1274 / 3.0) never clip 1-2px along the right/bottom edge.
+                if (r.x == 0 && right < geometry.width &&
+                        (static_cast<double>(geometry.width) - right) <= geometry.scaleX) {
+                    right = geometry.width;
+                }
+                if (r.y == 0 && bottom < geometry.height &&
+                        (static_cast<double>(geometry.height) - bottom) <= geometry.scaleY) {
+                    bottom = geometry.height;
+                }
+                r = {
+                    static_cast<uint64_t>(x),
+                    static_cast<uint64_t>(y),
+                    static_cast<uint64_t>(std::max(0.0, right - x)),
+                    static_cast<uint64_t>(std::max(0.0, bottom - y)),
+                };
+            }
+        }
+        // Clamp scissor strictly within target bounds for Vulkan validity.
+        if (r.x > geometry.width) r.x = geometry.width;
+        if (r.y > geometry.height) r.y = geometry.height;
+        if (r.width > geometry.width - r.x) r.width = geometry.width - r.x;
+        if (r.height > geometry.height - r.y) r.height = geometry.height - r.y;
+    }
+    if (tlsHit) {
+        if (t_activeEnc.hasScissor &&
+            t_activeEnc.scissor.x == r.x &&
+            t_activeEnc.scissor.y == r.y &&
+            t_activeEnc.scissor.width == r.width &&
+            t_activeEnc.scissor.height == r.height) {
+            return;
+        }
+        t_activeEnc.hasScissor = true;
+        t_activeEnc.scissor = r;
+    }
+    hm_metal_objc_encoder_set_scissor(eh, r.x, r.y, r.width, r.height);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_scissor(reinterpret_cast<uintptr_t>(self), r.x, r.y, r.width, r.height);
+    }
+}
+void EncSetScissorRects(void *self, void *, const MTLScissorRect *rects, uint64_t count) {
+    if (rects && count > 0) EncSetScissor(self, nullptr, rects[0]);
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     const uint32_t curPid = CurrentPid();
@@ -2660,30 +3373,61 @@ void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t id
         }
     }
     hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 0);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(idx), bh, off);
+    }
 }
 void EncSetFragmentBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_buffer(HandleOf(self), HandleOfSynced(buf), off, idx, 1);
+    const uint64_t bh = HandleOfSynced(buf);
+    hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 1);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(idx), bh, off);
+    }
 }
 void EncSetVertexBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
     const uint64_t eh = HandleOf(self);
-    for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 0);
+    const bool trackGlass = HasAnyGlassFast();
+    for (uint64_t i = 0; i < r.length; ++i) {
+        const uint64_t bh = HandleOfSynced(bufs ? bufs[i] : nullptr);
+        const uint64_t off = offs ? offs[i] : 0;
+        hm_metal_objc_encoder_set_buffer(eh, bh, off, r.location + i, 0);
+        if (__builtin_expect(trackGlass, 0)) {
+            hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(r.location + i), bh, off);
+        }
+    }
 }
 void EncSetFragmentBuffers(void *self, void *, void **bufs, const uint64_t *offs, NSRange r) {
     const uint64_t eh = HandleOf(self);
-    for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_buffer(eh, HandleOfSynced(bufs ? bufs[i] : nullptr), offs ? offs[i] : 0, r.location + i, 1);
+    const bool trackGlass = HasAnyGlassFast();
+    for (uint64_t i = 0; i < r.length; ++i) {
+        const uint64_t bh = HandleOfSynced(bufs ? bufs[i] : nullptr);
+        const uint64_t off = offs ? offs[i] : 0;
+        hm_metal_objc_encoder_set_buffer(eh, bh, off, r.location + i, 1);
+        if (__builtin_expect(trackGlass, 0)) {
+            hm_gpu_encoder_set_buffer(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(r.location + i), bh, off);
+        }
+    }
 }
 void EncSetVertexBufOff(void *self, void *, uint64_t off, uint64_t idx) {
     hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 0);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_buffer_offset(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(idx), off);
+    }
 }
 void EncSetFragmentBufOff(void *self, void *, uint64_t off, uint64_t idx) {
     hm_metal_objc_encoder_set_buffer_offset(HandleOf(self), off, idx, 1);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_buffer_offset(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(idx), off);
+    }
 }
 void EncSetVertexBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 0);
+    const auto *p = reinterpret_cast<const uint8_t *>(bytes);
+    hm_metal_objc_encoder_set_bytes(HandleOf(self), p, len, idx, 0);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_bytes(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(idx), p, static_cast<size_t>(len));
+    }
 }
 void EncSetVertexBufferStride(void *self, void *, void *buf, uint64_t off, uint64_t /*stride*/, uint64_t idx) {
     EncSetVertexBuffer(self, nullptr, buf, off, idx);
@@ -2699,67 +3443,199 @@ void EncSetVertexBytesStride(void *self, void *, const void *bytes, uint64_t len
 }
 void EncSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_bytes(HandleOf(self), reinterpret_cast<const uint8_t *>(bytes), len, idx, 1);
+    const auto *p = reinterpret_cast<const uint8_t *>(bytes);
+    hm_metal_objc_encoder_set_bytes(HandleOf(self), p, len, idx, 1);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_bytes(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(idx), p, static_cast<size_t>(len));
+    }
 }
 void EncSetVertexTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_vertex_texture(HandleOf(self), HandleOfSynced(tex), idx);
+    const uint64_t eh = HandleOf(self);
+    uint64_t th = 0;
+    FacadeKind tk = FacadeKind::Count;
+    bool hasNoCopy = false;
+    if (LookupHandle(tex, th, tk, &hasNoCopy) && hasNoCopy) {
+        SyncNoCopyIfNeeded(tex, true);
+    }
+    if (!hasNoCopy && idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.vTexSet[idx] && t_activeEnc.vTex[idx] == th) return;
+        t_activeEnc.vTexSet[idx] = true;
+        t_activeEnc.vTex[idx] = th;
+    } else if (idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        t_activeEnc.vTexSet[idx] = false;
+    }
+    hm_metal_objc_encoder_set_vertex_texture(eh, th, idx);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_texture(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(idx), th);
+    }
 }
 void EncSetFragmentTex(void *self, void *, void *tex, uint64_t idx) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
-    hm_metal_objc_encoder_set_fragment_texture(HandleOf(self), HandleOfSynced(tex), idx);
+    const uint64_t eh = HandleOf(self);
+    uint64_t th = 0;
+    FacadeKind tk = FacadeKind::Count;
+    bool hasNoCopy = false;
+    if (LookupHandle(tex, th, tk, &hasNoCopy) && hasNoCopy) {
+        SyncNoCopyIfNeeded(tex, true);
+    }
+    if (!hasNoCopy && idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.fTexSet[idx] && t_activeEnc.fTex[idx] == th) return;
+        t_activeEnc.fTexSet[idx] = true;
+        t_activeEnc.fTex[idx] = th;
+    } else if (idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        t_activeEnc.fTexSet[idx] = false;
+    }
+    hm_metal_objc_encoder_set_fragment_texture(eh, th, idx);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_texture(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(idx), th);
+    }
 }
 void EncSetVertexTexs(void *self, void *, void **texs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_vertex_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
+        EncSetVertexTex(self, nullptr, texs ? texs[i] : nullptr, r.location + i);
 }
 void EncSetFragmentTexs(void *self, void *, void **texs, NSRange r) {
-    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_fragment_texture(eh, HandleOfSynced(texs ? texs[i] : nullptr), r.location + i);
+        EncSetFragmentTex(self, nullptr, texs ? texs[i] : nullptr, r.location + i);
 }
 void EncSetVertexSamp(void *self, void *, void *samp, uint64_t idx) {
-    hm_metal_objc_encoder_set_vertex_sampler(HandleOf(self), HandleOf(samp), idx);
+    const uint64_t eh = HandleOf(self);
+    const uint64_t sh = HandleOf(samp);
+    if (idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.vSampSet[idx] && t_activeEnc.vSamp[idx] == sh) return;
+        t_activeEnc.vSampSet[idx] = true;
+        t_activeEnc.vSamp[idx] = sh;
+    }
+    hm_metal_objc_encoder_set_vertex_sampler(eh, sh, idx);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_sampler(reinterpret_cast<uintptr_t>(self), 0, static_cast<size_t>(idx), sh);
+    }
 }
 void EncSetFragmentSamp(void *self, void *, void *samp, uint64_t idx) {
-    hm_metal_objc_encoder_set_fragment_sampler(HandleOf(self), HandleOf(samp), idx);
+    const uint64_t eh = HandleOf(self);
+    const uint64_t sh = HandleOf(samp);
+    if (idx < 16 && MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.fSampSet[idx] && t_activeEnc.fSamp[idx] == sh) return;
+        t_activeEnc.fSampSet[idx] = true;
+        t_activeEnc.fSamp[idx] = sh;
+    }
+    hm_metal_objc_encoder_set_fragment_sampler(eh, sh, idx);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_sampler(reinterpret_cast<uintptr_t>(self), 1, static_cast<size_t>(idx), sh);
+    }
 }
 void EncSetVertexSamps(void *self, void *, void **samps, NSRange r) {
-    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_vertex_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
+        EncSetVertexSamp(self, nullptr, samps ? samps[i] : nullptr, r.location + i);
 }
 void EncSetFragmentSamps(void *self, void *, void **samps, NSRange r) {
-    const uint64_t eh = HandleOf(self);
     for (uint64_t i = 0; i < r.length; ++i)
-        hm_metal_objc_encoder_set_fragment_sampler(eh, HandleOf(samps ? samps[i] : nullptr), r.location + i);
+        EncSetFragmentSamp(self, nullptr, samps ? samps[i] : nullptr, r.location + i);
 }
 void EncSetVertexSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetVertexSamp(s, nullptr, samp, idx); }
 void EncSetFragmentSampLod(void *s, void *, void *samp, float, float, uint64_t idx) { EncSetFragmentSamp(s, nullptr, samp, idx); }
 void EncSetDepthStencil(void *self, void *, void *ds) {
-    hm_metal_objc_encoder_set_depth_stencil_state(HandleOf(self), HandleOf(ds));
+    const uint64_t eh = HandleOf(self);
+    const uint64_t dh = HandleOf(ds);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasDepthStencil && t_activeEnc.depthStencil == dh) return;
+        t_activeEnc.hasDepthStencil = true;
+        t_activeEnc.depthStencil = dh;
+    }
+    hm_metal_objc_encoder_set_depth_stencil_state(eh, dh);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_depth_stencil(reinterpret_cast<uintptr_t>(self), dh);
+    }
 }
 void EncSetStencilRef(void *self, void *, uint32_t v) {
-    hm_metal_objc_encoder_set_stencil_reference_value(HandleOf(self), v);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasStencilRef && t_activeEnc.stencilFront == v && t_activeEnc.stencilBack == v) return;
+        t_activeEnc.hasStencilRef = true;
+        t_activeEnc.stencilFront = v;
+        t_activeEnc.stencilBack = v;
+    }
+    hm_metal_objc_encoder_set_stencil_reference_value(eh, v);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_stencil_ref(reinterpret_cast<uintptr_t>(self), v, v);
+    }
 }
 void EncSetStencilRefFB(void *self, void *, uint32_t f, uint32_t b) {
-    hm_metal_objc_encoder_set_stencil_reference_values(HandleOf(self), f, b);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasStencilRef && t_activeEnc.stencilFront == f && t_activeEnc.stencilBack == b) return;
+        t_activeEnc.hasStencilRef = true;
+        t_activeEnc.stencilFront = f;
+        t_activeEnc.stencilBack = b;
+    }
+    hm_metal_objc_encoder_set_stencil_reference_values(eh, f, b);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_stencil_ref(reinterpret_cast<uintptr_t>(self), f, b);
+    }
 }
 void EncSetCullMode(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_cull_mode(HandleOf(self), m);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasCullMode && t_activeEnc.cullMode == m) return;
+        t_activeEnc.hasCullMode = true;
+        t_activeEnc.cullMode = m;
+    }
+    hm_metal_objc_encoder_set_cull_mode(eh, m);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_cull_mode(reinterpret_cast<uintptr_t>(self), m);
+    }
 }
 void EncSetFrontFace(void *self, void *, uint64_t w) {
-    hm_metal_objc_encoder_set_front_facing_winding(HandleOf(self), w);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasFrontFace && t_activeEnc.frontFace == w) return;
+        t_activeEnc.hasFrontFace = true;
+        t_activeEnc.frontFace = w;
+    }
+    hm_metal_objc_encoder_set_front_facing_winding(eh, w);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_front_face(reinterpret_cast<uintptr_t>(self), w);
+    }
 }
 void EncSetTriFill(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_triangle_fill_mode(HandleOf(self), m);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasTriFill && t_activeEnc.triFill == m) return;
+        t_activeEnc.hasTriFill = true;
+        t_activeEnc.triFill = m;
+    }
+    hm_metal_objc_encoder_set_triangle_fill_mode(eh, m);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_triangle_fill(reinterpret_cast<uintptr_t>(self), m);
+    }
 }
 void EncSetDepthClip(void *self, void *, uint64_t m) {
-    hm_metal_objc_encoder_set_depth_clip_mode(HandleOf(self), m);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasDepthClip && t_activeEnc.depthClip == m) return;
+        t_activeEnc.hasDepthClip = true;
+        t_activeEnc.depthClip = m;
+    }
+    hm_metal_objc_encoder_set_depth_clip_mode(eh, m);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_depth_clip(reinterpret_cast<uintptr_t>(self), m);
+    }
 }
 void EncSetBlendColor(void *self, void *, float r, float g, float b, float a) {
-    hm_metal_objc_encoder_set_blend_color(HandleOf(self), r, g, b, a);
+    const uint64_t eh = HandleOf(self);
+    if (MatchTlsActiveEncoder(self, eh)) {
+        if (t_activeEnc.hasBlendColor && t_activeEnc.blendR == r && t_activeEnc.blendG == g &&
+            t_activeEnc.blendB == b && t_activeEnc.blendA == a) {
+            return;
+        }
+        t_activeEnc.hasBlendColor = true;
+        t_activeEnc.blendR = r; t_activeEnc.blendG = g; t_activeEnc.blendB = b; t_activeEnc.blendA = a;
+    }
+    hm_metal_objc_encoder_set_blend_color(eh, r, g, b, a);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        hm_gpu_encoder_set_blend_color(reinterpret_cast<uintptr_t>(self), r, g, b, a);
+    }
 }
 void EncSetColorStore(void *self, void *, uint64_t a, uint64_t i) { hm_metal_objc_encoder_set_color_store_action(HandleOf(self), a, i); }
 void EncSetDepthStore(void *self, void *, uint64_t a) { hm_metal_objc_encoder_set_depth_store_action(HandleOf(self), a); }
@@ -2805,7 +3681,16 @@ void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
-    const uint64_t eh = HandleOf(self);
+    uint64_t eh = HandleOf(self);
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        const HmGpuDrawAction act = hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
+        if (act.skip_draw) return;
+        if (act.swapped) {
+            ApplyEncoderSwap(self, act);
+            eh = act.new_enc_handle;
+            if (!eh) return;
+        }
+    }
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (hm_metal_objc_encoder_draw(eh, prim, start, count, inst, baseInst) == 0) return;
         const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -2827,9 +3712,18 @@ void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t 
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
-    const uint64_t eh = HandleOf(self);
-    const uint64_t ib = HandleOf(idxBuf);
+    uint64_t eh = HandleOf(self);
+    const uint64_t ib = HandleOfSynced(idxBuf);
     if (!ib) return;
+    if (__builtin_expect(HasAnyGlassFast(), 0)) {
+        const HmGpuDrawAction act = hm_gpu_encoder_before_draw(reinterpret_cast<uintptr_t>(self), eh);
+        if (act.skip_draw) return;
+        if (act.swapped) {
+            ApplyEncoderSwap(self, act);
+            eh = act.new_enc_handle;
+            if (!eh) return;
+        }
+    }
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (hm_metal_objc_encoder_draw_indexed(eh, prim, count, idxType, ib, idxOff, inst, baseVtx, baseInst) == 0) return;
         const char *err = hm_metal_objc_last_error() ? hm_metal_objc_last_error() : "";
@@ -2852,7 +3746,21 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 void EncEnd(void *self, void *) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbEndUs);
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
-    if (h) hm_metal_objc_encoder_end(h);
+    const bool wasGlassTracked = (t_activeEnc.encObj == self && t_activeEnc.glassTracked);
+    ClearTlsActiveEncoder(self);
+    if (h) {
+        bool endedByGlass = false;
+        if (__builtin_expect(HasAnyGlassFast() || wasGlassTracked, 0)) {
+            const HmGpuDrawAction act = hm_gpu_encoder_end(reinterpret_cast<uintptr_t>(self), h);
+            if (act.swapped) {
+                ApplyEncoderSwap(self, act);
+                endedByGlass = true;
+            }
+        }
+        if (!endedByGlass) {
+            hm_metal_objc_encoder_end(h);
+        }
+    }
 }
 
 // ============================================================================
@@ -2956,7 +3864,7 @@ uint64_t CompExecWidth(void *s, void *) { return hm_metal_objc_compute_pipeline_
 uint64_t CompStaticTGMem(void *s, void *) { return hm_metal_objc_compute_pipeline_static_threadgroup_memory(HandleOf(s)); }
 
 void CompSetPipeline(void *s, void *, void *p) { hm_metal_objc_compute_set_pipeline(HandleOf(s), HandleOf(p)); }
-void CompSetBuffer(void *s, void *, void *b, uint64_t o, uint64_t i) { hm_metal_objc_compute_set_buffer(HandleOf(s), HandleOf(b), o, i); }
+void CompSetBuffer(void *s, void *, void *b, uint64_t o, uint64_t i) { hm_metal_objc_compute_set_buffer(HandleOf(s), HandleOfSynced(b), o, i); }
 void CompSetBuffers(void *s, void *, void **bs, const uint64_t *os, NSRange r) {
     for (uint64_t i = 0; i < r.length; ++i) CompSetBuffer(s, nullptr, bs ? bs[i] : nullptr, os ? os[i] : 0, r.location + i);
 }
@@ -2965,7 +3873,7 @@ void CompSetBytes(void *s, void *, const void *p, uint64_t l, uint64_t i) {
     hm_metal_objc_compute_set_bytes(HandleOf(s), reinterpret_cast<const uint8_t *>(p), l, i);
 }
 void CompSetTex(void *s, void *, void *t, uint64_t i) {
-    const uint64_t th = HandleOf(t);
+    const uint64_t th = HandleOfSynced(t);
     hm_gpu_cb_note_texture_write(HandleOf(CommonParent(s, nullptr)), th);
     hm_metal_objc_compute_set_texture(HandleOf(s), th, i);
 }
@@ -2984,12 +3892,451 @@ void CompDispatchThreads(void *s, void *, MTLSize w, MTLSize t) {
     hm_metal_objc_compute_dispatch_threads(HandleOf(s), w.width, w.height, w.depth, t.width, t.height, t.depth);
 }
 void CompDispatchIndirect(void *s, void *, void *b, uint64_t o, MTLSize t) {
-    hm_metal_objc_compute_dispatch_threadgroups_indirect(HandleOf(s), HandleOf(b), o, t.width, t.height, t.depth);
+    hm_metal_objc_compute_dispatch_threadgroups_indirect(HandleOf(s), HandleOfSynced(b), o, t.width, t.height, t.depth);
 }
 void CompMemBarrier(void *s, void *, uint64_t sc) { hm_metal_objc_compute_memory_barrier_scope(HandleOf(s), sc); }
 void CompEnd(void *self, void *) {
     const uint64_t h = TakeHandle(self, FacadeKind::ComputeEncoder);
     if (h) hm_metal_objc_compute_end(h);
+}
+
+// ============================================================================
+// MTLArgumentEncoder & MTLIndirectCommandBuffer Facades
+// ============================================================================
+struct ArgEncoderState {
+    void *device = nullptr;
+    void *label = nullptr;
+    void *argBuffer = nullptr;
+    uint64_t argOffset = 0;
+    uint64_t encodedLength = 256;
+    uint64_t alignment = 8;
+    std::vector<uint8_t> scratch;
+};
+
+struct IndirectCommandBufferState {
+    void *device = nullptr;
+    void *label = nullptr;
+    uint64_t maxCommandCount = 0;
+    uint64_t options = 0;
+    uint64_t commandTypes = 0;
+};
+
+struct IndirectCommandSlotRef {
+    void *icb = nullptr;
+    uint64_t index = 0;
+};
+
+std::mutex gArgEncMutex;
+std::unordered_map<void *, ArgEncoderState> gArgEncoders;
+std::mutex gIcbMutex;
+std::unordered_map<void *, IndirectCommandBufferState> gIcbStates;
+std::unordered_map<void *, IndirectCommandSlotRef> gIcbCmdRefs;
+
+void *MakeArgEncoderFacade(void *device, uint64_t encodedLen = 256, uint64_t align = 8) {
+    void *cls = Cls("HMRealMetalArgumentEncoder");
+    if (!cls) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    ArgEncoderState st;
+    st.device = device ? Msg<void *>(device, "retain") : nullptr;
+    st.encodedLength = std::max<uint64_t>(64, encodedLen);
+    st.alignment = std::max<uint64_t>(8, align);
+    st.scratch.resize(static_cast<size_t>(std::min<uint64_t>(st.encodedLength, 4096)), 0);
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        gArgEncoders[obj] = std::move(st);
+    }
+    return obj;
+}
+
+void *DeviceNewArgEncoderWithArguments(void *self, void *, void *argsArr) {
+    uint64_t count = argsArr ? Msg<uint64_t>(argsArr, "count") : 0;
+    uint64_t encodedLen = std::max<uint64_t>(256, count * 16ULL);
+    return MakeArgEncoderFacade(self, encodedLen, 8);
+}
+
+void *DeviceNewArgEncoderWithBufferBinding(void *self, void *, void *) {
+    return MakeArgEncoderFacade(self, 256, 8);
+}
+
+void *FnNewArgEncoderWithBufferIndex(void *self, void *, uint64_t) {
+    void *dev = CommonParent(self, nullptr);
+    if (!dev) dev = R().defaultDevice;
+    return MakeArgEncoderFacade(dev, 256, 8);
+}
+
+void *FnNewArgEncoderWithBufferIndexReflection(void *self, void *, uint64_t idx, void **outRefl) {
+    if (outRefl) *outRefl = nullptr;
+    return FnNewArgEncoderWithBufferIndex(self, nullptr, idx);
+}
+
+void *ArgEncDevice(void *self, void *) {
+    std::lock_guard<std::mutex> l(gArgEncMutex);
+    auto it = gArgEncoders.find(self);
+    return it != gArgEncoders.end() ? it->second.device : R().defaultDevice;
+}
+
+void *ArgEncLabel(void *self, void *) {
+    std::lock_guard<std::mutex> l(gArgEncMutex);
+    auto it = gArgEncoders.find(self);
+    return it != gArgEncoders.end() ? it->second.label : nullptr;
+}
+
+void ArgEncSetLabel(void *self, void *, void *label) {
+    void *ret = label ? Msg<void *>(label, "retain") : nullptr;
+    void *prev = nullptr;
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        auto it = gArgEncoders.find(self);
+        if (it != gArgEncoders.end()) {
+            prev = it->second.label;
+            it->second.label = ret;
+            ret = nullptr;
+        }
+    }
+    if (ret) MsgVoid(ret, "release");
+    if (prev) MsgVoid(prev, "release");
+}
+
+uint64_t ArgEncEncodedLength(void *self, void *) {
+    std::lock_guard<std::mutex> l(gArgEncMutex);
+    auto it = gArgEncoders.find(self);
+    return it != gArgEncoders.end() ? it->second.encodedLength : 256;
+}
+
+uint64_t ArgEncAlignment(void *self, void *) {
+    std::lock_guard<std::mutex> l(gArgEncMutex);
+    auto it = gArgEncoders.find(self);
+    return it != gArgEncoders.end() ? it->second.alignment : 8;
+}
+
+void ArgEncSetArgumentBufferOffset(void *self, void *, void *buf, uint64_t offset) {
+    void *ret = buf ? Msg<void *>(buf, "retain") : nullptr;
+    void *prev = nullptr;
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        auto it = gArgEncoders.find(self);
+        if (it != gArgEncoders.end()) {
+            prev = it->second.argBuffer;
+            it->second.argBuffer = ret;
+            it->second.argOffset = offset;
+            ret = nullptr;
+        }
+    }
+    if (ret) MsgVoid(ret, "release");
+    if (prev) MsgVoid(prev, "release");
+}
+
+void ArgEncSetArgumentBufferArrayElement(void *self, void *, void *buf, uint64_t startOffset, uint64_t arrayElement) {
+    const uint64_t stride = ArgEncEncodedLength(self, nullptr);
+    ArgEncSetArgumentBufferOffset(self, nullptr, buf, startOffset + arrayElement * stride);
+}
+
+void ArgEncWriteSlotU64(void *self, uint64_t index, uint64_t val) {
+    void *buf = nullptr;
+    uint64_t baseOff = 0;
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        auto it = gArgEncoders.find(self);
+        if (it == gArgEncoders.end()) return;
+        buf = it->second.argBuffer;
+        baseOff = it->second.argOffset;
+    }
+    if (!buf) return;
+    const uint64_t bufH = HandleOf(buf);
+    if (!bufH) return;
+    auto *ptr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
+    const uint64_t len = hm_metal_objc_buffer_length(bufH);
+    const uint64_t pos = baseOff + index * 8ULL;
+    if (ptr && pos + sizeof(uint64_t) <= len) {
+        std::memcpy(ptr + pos, &val, sizeof(uint64_t));
+    }
+}
+
+void ArgEncSetBuffer(void *self, void *, void *buf, uint64_t offset, uint64_t index) {
+    const uint64_t h = HandleOf(buf);
+    ArgEncWriteSlotU64(self, index, h ? (h + offset) : 0ULL);
+}
+
+void ArgEncSetBuffers(void *self, void *, void **bufs, const uint64_t *offsets, NSRange r) {
+    for (uint64_t i = 0; i < r.length; ++i) {
+        ArgEncSetBuffer(self, nullptr, bufs ? bufs[i] : nullptr, offsets ? offsets[i] : 0, r.location + i);
+    }
+}
+
+void ArgEncSetTexture(void *self, void *, void *tex, uint64_t index) {
+    ArgEncWriteSlotU64(self, index, HandleOf(tex));
+}
+
+void ArgEncSetTextures(void *self, void *, void **texs, NSRange r) {
+    for (uint64_t i = 0; i < r.length; ++i) {
+        ArgEncSetTexture(self, nullptr, texs ? texs[i] : nullptr, r.location + i);
+    }
+}
+
+void ArgEncSetSampler(void *self, void *, void *samp, uint64_t index) {
+    ArgEncWriteSlotU64(self, index, HandleOf(samp));
+}
+
+void ArgEncSetSamplers(void *self, void *, void **samps, NSRange r) {
+    for (uint64_t i = 0; i < r.length; ++i) {
+        ArgEncSetSampler(self, nullptr, samps ? samps[i] : nullptr, r.location + i);
+    }
+}
+
+void ArgEncSetObjectAtIndex(void *self, void *, void *obj, uint64_t index) {
+    ArgEncWriteSlotU64(self, index, HandleOf(obj));
+}
+
+void ArgEncSetObjectsRange(void *self, void *, void **objs, NSRange r) {
+    for (uint64_t i = 0; i < r.length; ++i) {
+        ArgEncWriteSlotU64(self, r.location + i, objs ? HandleOf(objs[i]) : 0ULL);
+    }
+}
+
+void *ArgEncConstantDataAtIndex(void *self, void *, uint64_t index) {
+    void *buf = nullptr;
+    uint64_t baseOff = 0;
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        auto it = gArgEncoders.find(self);
+        if (it == gArgEncoders.end()) return nullptr;
+        buf = it->second.argBuffer;
+        baseOff = it->second.argOffset;
+        if (!buf) {
+            const size_t need = static_cast<size_t>((index + 1) * 16ULL);
+            if (need > it->second.scratch.size() && need <= 65536) {
+                it->second.scratch.resize(need, 0);
+            }
+            const size_t off = static_cast<size_t>(index * 16ULL);
+            if (off < it->second.scratch.size()) return it->second.scratch.data() + off;
+            return it->second.scratch.empty() ? nullptr : it->second.scratch.data();
+        }
+    }
+    const uint64_t bufH = HandleOf(buf);
+    if (bufH) {
+        auto *ptr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
+        const uint64_t len = hm_metal_objc_buffer_length(bufH);
+        const uint64_t pos = baseOff + index * 16ULL;
+        if (ptr && pos < len) return ptr + pos;
+        if (ptr && baseOff < len) return ptr + baseOff;
+    }
+    return nullptr;
+}
+
+void *ArgEncNewNestedEncoder(void *self, void *, uint64_t) {
+    return MakeArgEncoderFacade(ArgEncDevice(self, nullptr), 128, 8);
+}
+
+void ArgEncDealloc(void *self, void *) {
+    ArgEncoderState st;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> l(gArgEncMutex);
+        auto it = gArgEncoders.find(self);
+        if (it != gArgEncoders.end()) {
+            st = std::move(it->second);
+            gArgEncoders.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        if (st.label) MsgVoid(st.label, "release");
+        if (st.argBuffer) MsgVoid(st.argBuffer, "release");
+        if (st.device) MsgVoid(st.device, "release");
+    }
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
+void *DeviceNewIndirectCommandBuffer(void *self, void *, void *desc, uint64_t maxCount, uint64_t options) {
+    void *cls = Cls("HMRealMetalIndirectCommandBuffer");
+    if (!cls) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    IndirectCommandBufferState st;
+    st.device = self ? Msg<void *>(self, "retain") : nullptr;
+    st.maxCommandCount = maxCount;
+    st.options = options;
+    st.commandTypes = desc ? Msg<uint64_t>(desc, "commandTypes") : 0;
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        gIcbStates[obj] = std::move(st);
+    }
+    return obj;
+}
+
+uint64_t DeviceMaxArgBufferSamplerCount(void *, void *) { return 16; }
+
+void *IcbDevice(void *self, void *) {
+    std::lock_guard<std::mutex> l(gIcbMutex);
+    auto it = gIcbStates.find(self);
+    return it != gIcbStates.end() ? it->second.device : R().defaultDevice;
+}
+
+void *IcbLabel(void *self, void *) {
+    std::lock_guard<std::mutex> l(gIcbMutex);
+    auto it = gIcbStates.find(self);
+    return it != gIcbStates.end() ? it->second.label : nullptr;
+}
+
+void IcbSetLabel(void *self, void *, void *label) {
+    void *ret = label ? Msg<void *>(label, "retain") : nullptr;
+    void *prev = nullptr;
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        auto it = gIcbStates.find(self);
+        if (it != gIcbStates.end()) {
+            prev = it->second.label;
+            it->second.label = ret;
+            ret = nullptr;
+        }
+    }
+    if (ret) MsgVoid(ret, "release");
+    if (prev) MsgVoid(prev, "release");
+}
+
+uint64_t IcbSize(void *self, void *) {
+    std::lock_guard<std::mutex> l(gIcbMutex);
+    auto it = gIcbStates.find(self);
+    return it != gIcbStates.end() ? it->second.maxCommandCount : 0;
+}
+
+uint64_t IcbAllocatedSize(void *self, void *) {
+    return IcbSize(self, nullptr) * 64ULL;
+}
+
+MTLResourceID IcbGpuResourceID(void *self, void *) {
+    return {reinterpret_cast<uint64_t>(self)};
+}
+
+void IcbResetWithRange(void *, void *, NSRange) {}
+
+void *IcbRenderCommandAtIndex(void *self, void *, uint64_t idx) {
+    void *cls = Cls("HMRealMetalIndirectRenderCommand");
+    if (!cls) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        gIcbCmdRefs[obj] = {self, idx};
+    }
+    return Autorelease(obj);
+}
+
+void *IcbComputeCommandAtIndex(void *self, void *, uint64_t idx) {
+    void *cls = Cls("HMRealMetalIndirectComputeCommand");
+    if (!cls) return nullptr;
+    void *obj = Msg<void *>(cls, "alloc");
+    if (!obj) return nullptr;
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        gIcbCmdRefs[obj] = {self, idx};
+    }
+    return Autorelease(obj);
+}
+
+void IcbCmdDealloc(void *self, void *) {
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        gIcbCmdRefs.erase(self);
+    }
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
+void IcbDealloc(void *self, void *) {
+    IndirectCommandBufferState st;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> l(gIcbMutex);
+        auto it = gIcbStates.find(self);
+        if (it != gIcbStates.end()) {
+            st = std::move(it->second);
+            gIcbStates.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        if (st.label) MsgVoid(st.label, "release");
+        if (st.device) MsgVoid(st.device, "release");
+    }
+    if (R().runtime.object_dispose) R().runtime.object_dispose(self);
+}
+
+void NoOpObjRange(void *, void *, void *, NSRange) {}
+void NoOpObjRangeObjU64(void *, void *, void *, NSRange, void *, uint64_t) {}
+void NoOpIcbDraw(void *, void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {}
+void NoOpIcbDrawIdx(void *, void *, uint64_t, uint64_t, uint64_t, void *, uint64_t, uint64_t, int64_t, uint64_t) {}
+void NoOpIcbDispatch(void *, void *, MTLSize, MTLSize) {}
+void NoOpIcbRegion(void *, void *, MTLRegion) {}
+
+static std::atomic<uint64_t> gOrigCIContextWithMtlDevice {0};
+static std::atomic<uint64_t> gOrigCIContextWithMtlDeviceOpts {0};
+
+static void *MakeSoftwareCIContext(void *ciCls) {
+    if (!ciCls) return nullptr;
+    void *dictCls = Cls("NSDictionary");
+    void *numCls = Cls("NSNumber");
+    void *opts = nullptr;
+    if (dictCls && numCls) {
+        void *yesNum = Msg<void *>(numCls, "numberWithBool:", true);
+        void *key = NsString("useSoftwareRenderer");
+        if (yesNum && key) {
+            opts = Msg<void *>(dictCls, "dictionaryWithObject:forKey:", yesNum, key);
+        }
+    }
+    if (opts && Responds(ciCls, "contextWithOptions:")) {
+        return Msg<void *>(ciCls, "contextWithOptions:", opts);
+    }
+    return Msg<void *>(ciCls, "context");
+}
+
+static void *HookCIContextWithMtlDevice(void *self, void *sel, void *dev) {
+    if (AllowCoreImageGpuLibrary()) {
+        if (const uint64_t orig = gOrigCIContextWithMtlDevice.load(std::memory_order_acquire)) {
+            hm::probe::SyncCurrentGuestX18();
+            void *ctx = reinterpret_cast<void *(*)(void *, void *, void *)>(orig)(self, sel, dev);
+            if (ctx) return ctx;
+        }
+    }
+    return MakeSoftwareCIContext(self);
+}
+
+static void *HookCIContextWithMtlDeviceOpts(void *self, void *sel, void *dev, void *opts) {
+    if (AllowCoreImageGpuLibrary()) {
+        if (const uint64_t orig = gOrigCIContextWithMtlDeviceOpts.load(std::memory_order_acquire)) {
+            hm::probe::SyncCurrentGuestX18();
+            void *ctx = reinterpret_cast<void *(*)(void *, void *, void *, void *)>(orig)(self, sel, dev, opts);
+            if (ctx) return ctx;
+        }
+    }
+    return MakeSoftwareCIContext(self);
+}
+
+void InstallCoreImageContextGuard() {
+    // Keep fullSimulatorProcess (iconservicesagent / SpringBoard) on its exact native path.
+    if (hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
+        IsIconServicesAgentProcess()) {
+        return;
+    }
+    auto &r = R();
+    void *ciCls = Cls("CIContext");
+    if (!ciCls || !r.runtime.object_getClass || !r.runtime.class_getInstanceMethod || !r.runtime.method_setImplementation) {
+        return;
+    }
+    void *meta = r.runtime.object_getClass(ciCls);
+    if (!meta) return;
+    if (!gOrigCIContextWithMtlDevice.load(std::memory_order_acquire)) {
+        if (void *m = r.runtime.class_getInstanceMethod(meta, Sel("contextWithMTLDevice:"))) {
+            void *orig = r.runtime.method_setImplementation(m, reinterpret_cast<void *>(&HookCIContextWithMtlDevice));
+            gOrigCIContextWithMtlDevice.store(reinterpret_cast<uint64_t>(orig), std::memory_order_release);
+        }
+    }
+    if (!gOrigCIContextWithMtlDeviceOpts.load(std::memory_order_acquire)) {
+        if (void *m = r.runtime.class_getInstanceMethod(meta, Sel("contextWithMTLDevice:options:"))) {
+            void *orig = r.runtime.method_setImplementation(m, reinterpret_cast<void *>(&HookCIContextWithMtlDeviceOpts));
+            gOrigCIContextWithMtlDeviceOpts.store(reinterpret_cast<uint64_t>(orig), std::memory_order_release);
+        }
+    }
 }
 
 // ============================================================================
@@ -3038,6 +4385,7 @@ bool EnsureRuntime() {
     r.runtime.sel_registerName = GuestFn<decltype(r.runtime.sel_registerName)>(sym("_sel_registerName"));
     r.runtime.sel_getName = GuestFn<decltype(r.runtime.sel_getName)>(sym("_sel_getName"));
     r.runtime.object_getClass = GuestFn<decltype(r.runtime.object_getClass)>(sym("_object_getClass"));
+    r.runtime.class_getSuperclass = GuestFn<decltype(r.runtime.class_getSuperclass)>(sym("_class_getSuperclass"));
     r.runtime.class_getName = GuestFn<decltype(r.runtime.class_getName)>(sym("_class_getName"));
     r.runtime.class_getMethodImplementation = GuestFn<decltype(r.runtime.class_getMethodImplementation)>(sym("_class_getMethodImplementation"));
     r.runtime.method_getTypeEncoding = GuestFn<decltype(r.runtime.method_getTypeEncoding)>(sym("_method_getTypeEncoding"));
@@ -3233,6 +4581,10 @@ bool EnsureFacades() {
         {"newComputePipelineStateWithDescriptor:options:reflection:error:", (void *)&DeviceNewComputePipelineDesc, "@48@0:8@16Q24^@32^@40"},
         {"newSharedEvent", (void *)&DeviceNewSharedEvent, "@16@0:8"},
         {"newEvent", (void *)&DeviceNewSharedEvent, "@16@0:8"},
+        {"newArgumentEncoderWithArguments:", (void *)&DeviceNewArgEncoderWithArguments, "@24@0:8@16"},
+        {"newArgumentEncoderWithBufferBinding:", (void *)&DeviceNewArgEncoderWithBufferBinding, "@24@0:8@16"},
+        {"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", (void *)&DeviceNewIndirectCommandBuffer, "@40@0:8@16Q24Q32"},
+        {"maxArgumentBufferSamplerCount", (void *)&DeviceMaxArgBufferSamplerCount, "Q16@0:8"},
         {"supportsDynamicLibraries", (void *)&RetFalse, "B16@0:8"},
         {"supportsRenderDynamicLibraries", (void *)&RetFalse, "B16@0:8"},
         {"supportsFunctionPointers", (void *)&RetFalse, "B16@0:8"},
@@ -3253,9 +4605,14 @@ bool EnsureFacades() {
         {"pixelFormat", (void *)&TexFormat, "Q16@0:8"},
         {"usage", (void *)&TexUsage, "Q16@0:8"},
         {"storageMode", (void *)&TexStorage, "Q16@0:8"},
-        {"cpuCacheMode", (void *)&RetZeroU64, "Q16@0:8"},
-        {"hazardTrackingMode", (void *)&RetZeroU64, "Q16@0:8"},
-        {"resourceOptions", (void *)&RetZeroU64, "Q16@0:8"},
+        {"cpuCacheMode", (void *)&TexCpuCacheMode, "Q16@0:8"},
+        {"hazardTrackingMode", (void *)&TexHazardTrackingMode, "Q16@0:8"},
+        {"resourceOptions", (void *)&TexResourceOptions, "Q16@0:8"},
+        {"allowGPUOptimizedContents", (void *)&TexAllowGpuOptimized, "B16@0:8"},
+        {"protectionOptions", (void *)&TexProtectionOptions, "Q16@0:8"},
+        {"allocatedSize", (void *)&TexAllocatedSize, "Q16@0:8"},
+        {"gpuResourceID", (void *)&TexGpuResourceID, "{?=Q}16@0:8"},
+        {"isAliasable", (void *)&RetFalse, "B16@0:8"},
         {"setPurgeableState:", (void *)&TexPurgeable, "Q24@0:8Q16"},
         {"setResponsibleProcess:", (void *)&NoOpU64, "v20@0:8i16"},
         {"iosurface", (void *)&TexIOSurface, "^{__IOSurface=}16@0:8"},
@@ -3265,8 +4622,8 @@ bool EnsureFacades() {
         {"buffer", (void *)&TexBuffer, "@16@0:8"},
         {"bufferOffset", (void *)&TexBufferOffset, "Q16@0:8"},
         {"bufferBytesPerRow", (void *)&TexBufferBytesPerRow, "Q16@0:8"},
-        {"parentRelativeLevel", (void *)&RetZeroU64, "Q16@0:8"},
-        {"parentRelativeSlice", (void *)&RetZeroU64, "Q16@0:8"},
+        {"parentRelativeLevel", (void *)&TexParentRelativeLevel, "Q16@0:8"},
+        {"parentRelativeSlice", (void *)&TexParentRelativeSlice, "Q16@0:8"},
         {"isFramebufferOnly", (void *)&RetFalse, "B16@0:8"},
         {"isShareable", (void *)&RetTrue, "B16@0:8"},
         {"swizzle", (void *)&TexSwizzle, "{?=CCCC}16@0:8"},
@@ -3320,6 +4677,8 @@ bool EnsureFacades() {
         {"presentDrawable:afterMinimumDuration:", (void *)&CBPresentDrawableTime, "v32@0:8@16d24"},
         {"encodeSignalEvent:value:", (void *)&NoOpObjU64, "v32@0:8@16Q24"},
         {"encodeWaitForEvent:value:", (void *)&NoOpObjU64, "v32@0:8@16Q24"},
+        {"pushDebugGroup:", (void *)&NoOpObj, "v24@0:8@16"},
+        {"popDebugGroup", (void *)&NoOpVoid, "v16@0:8"},
     };
     const MethodEntry libM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
@@ -3345,10 +4704,16 @@ bool EnsureFacades() {
         {"functionType", (void *)&FunctionType, "Q16@0:8"},
         {"vertexAttributes", (void *)&FunctionVertexAttributes, "@16@0:8"},
         {"stageInputAttributes", (void *)&FunctionVertexAttributes, "@16@0:8"},
+        {"newArgumentEncoderWithBufferIndex:", (void *)&FnNewArgEncoderWithBufferIndex, "@24@0:8Q16"},
+        {"newArgumentEncoderWithBufferIndex:reflection:", (void *)&FnNewArgEncoderWithBufferIndexReflection, "@32@0:8Q16^@24"},
     };
     const MethodEntry pipeM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
         {"label", (void *)&CommonLabel, "@16@0:8"},
+        {"supportIndirectCommandBuffers", (void *)&RetFalse, "B16@0:8"},
+        {"maxTotalThreadsPerThreadgroup", (void *)&Ret256U64, "Q16@0:8"},
+        {"threadgroupSizeMatchesTileSize", (void *)&RetFalse, "B16@0:8"},
+        {"imageblockSampleLength", (void *)&RetZeroU64, "Q16@0:8"},
     };
     const MethodEntry bufM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
@@ -3361,6 +4726,7 @@ bool EnsureFacades() {
         {"storageMode", (void *)&RetZeroU64, "Q16@0:8"},
         {"hazardTrackingMode", (void *)&RetZeroU64, "Q16@0:8"},
         {"resourceOptions", (void *)&RetZeroU64, "Q16@0:8"},
+        {"isAliasable", (void *)&RetFalse, "B16@0:8"},
         {"setPurgeableState:", (void *)&TexPurgeable, "Q24@0:8Q16"},
         {"setResponsibleProcess:", (void *)&NoOpU64, "v20@0:8i16"},
         {"didModifyRange:", (void *)&BufferDidModifyRange, "v32@0:8{_NSRange=QQ}16"},
@@ -3376,7 +4742,9 @@ bool EnsureFacades() {
         {"insertDebugSignpost:", (void *)&NoOpObj, "v24@0:8@16"},
         {"setRenderPipelineState:", (void *)&EncSetPipeline, "v24@0:8@16"},
         {"setViewport:", (void *)&EncSetViewport, "v64@0:8{?=dddddd}16"},
+        {"setViewports:count:", (void *)&EncSetViewports, "v32@0:8r^{?=dddddd}16Q24"},
         {"setScissorRect:", (void *)&EncSetScissor, "v48@0:8{?=QQQQ}16"},
+        {"setScissorRects:count:", (void *)&EncSetScissorRects, "v32@0:8r^{?=QQQQ}16Q24"},
         {"setVertexBuffer:offset:atIndex:", (void *)&EncSetVertexBuffer, "v40@0:8@16Q24Q32"},
         {"setVertexBuffers:offsets:withRange:", (void *)&EncSetVertexBuffers, "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
         {"setVertexBufferOffset:atIndex:", (void *)&EncSetVertexBufOff, "v32@0:8Q16Q24"},
@@ -3408,12 +4776,25 @@ bool EnsureFacades() {
         {"setDepthClipMode:", (void *)&EncSetDepthClip, "v24@0:8Q16"},
         {"setBlendColorRed:green:blue:alpha:", (void *)&EncSetBlendColor, "v32@0:8f16f20f24f28"},
         {"setColorStoreAction:atIndex:", (void *)&EncSetColorStore, "v32@0:8Q16Q24"},
+        {"setColorStoreActionOptions:atIndex:", (void *)&NoOpU64U64, "v32@0:8Q16Q24"},
         {"setDepthStoreAction:", (void *)&EncSetDepthStore, "v24@0:8Q16"},
+        {"setDepthStoreActionOptions:", (void *)&NoOpU64, "v24@0:8Q16"},
         {"setStencilStoreAction:", (void *)&EncSetStencilStore, "v24@0:8Q16"},
+        {"setStencilStoreActionOptions:", (void *)&NoOpU64, "v24@0:8Q16"},
+        {"setDepthBias:slopeScale:clamp:", (void *)&NoOpF3, "v28@0:8f16f20f24"},
+        {"setVisibilityResultMode:offset:", (void *)&NoOpU64U64, "v32@0:8Q16Q24"},
+        {"memoryBarrierWithScope:afterStages:beforeStages:", (void *)&NoOpU64x3, "v40@0:8Q16Q24Q32"},
+        {"memoryBarrierWithResources:count:afterStages:beforeStages:", (void *)&NoOpObjU64U64U64, "v48@0:8r^@16Q24Q32Q40"},
         {"useResource:usage:", (void *)&NoOpObjU64, "v32@0:8@16Q24"},
         {"useResources:count:usage:", (void *)&NoOpObjU64U64, "v40@0:8r^@16Q24Q32"},
         {"useResource:usage:stages:", (void *)&NoOpObjU64U64, "v40@0:8@16Q24Q32"},
         {"useResources:count:usage:stages:", (void *)&NoOpObjU64U64U64, "v48@0:8r^@16Q24Q32Q40"},
+        {"useHeap:", (void *)&NoOpObj, "v24@0:8@16"},
+        {"useHeaps:count:", (void *)&NoOpObjU64, "v32@0:8r^@16Q24"},
+        {"useHeap:stages:", (void *)&NoOpObjU64, "v32@0:8@16Q24"},
+        {"useHeaps:count:stages:", (void *)&NoOpObjU64U64, "v40@0:8r^@16Q24Q32"},
+        {"executeCommandsInBuffer:withRange:", (void *)&NoOpObjRange, "v40@0:8@16{_NSRange=QQ}24"},
+        {"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", (void *)&NoOpObjU64U64, "v40@0:8@16@24Q32"},
         {"drawPrimitives:vertexStart:vertexCount:", (void *)&EncDraw, "v40@0:8Q16Q24Q32"},
         {"drawPrimitives:vertexStart:vertexCount:instanceCount:", (void *)&EncDrawInst, "v48@0:8Q16Q24Q32Q40"},
         {"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (void *)&EncDrawBaseInst, "v56@0:8Q16Q24Q32Q40Q48"},
@@ -3443,15 +4824,18 @@ bool EnsureFacades() {
         {"fillBuffer:range:value:", (void *)&BlitFillBuf, "v40@0:8@16{_NSRange=QQ}24C36"},
         {"generateMipmapsForTexture:", (void *)&BlitGenMips, "v24@0:8@16"},
         {"synchronizeResource:", (void *)&NoOpObj, "v24@0:8@16"},
+        {"resetCommandsInBuffer:withRange:", (void *)&NoOpObjRange, "v40@0:8@16{_NSRange=QQ}24"},
+        {"copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:", (void *)&NoOpObjRangeObjU64, "v56@0:8@16{_NSRange=QQ}24@40Q48"},
+        {"optimizeIndirectCommandBuffer:withRange:", (void *)&NoOpObjRange, "v40@0:8@16{_NSRange=QQ}24"},
         {"endEncoding", (void *)&BlitEnd, "v16@0:8"},
     };
     const MethodEntry dsM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
         {"label", (void *)&CommonLabel, "@16@0:8"},
-        {"readsDepth", (void *)&RetFalse, "B16@0:8"},
-        {"readsStencil", (void *)&RetFalse, "B16@0:8"},
-        {"writesDepth", (void *)&RetTrue, "B16@0:8"},
-        {"writesStencil", (void *)&RetFalse, "B16@0:8"},
+        {"readsDepth", (void *)&DSReadsDepth, "B16@0:8"},
+        {"readsStencil", (void *)&DSReadsStencil, "B16@0:8"},
+        {"writesDepth", (void *)&DSWritesDepth, "B16@0:8"},
+        {"writesStencil", (void *)&DSWritesStencil, "B16@0:8"},
     };
     const MethodEntry cpM[] = {
         {"device", (void *)&CommonParent, "@16@0:8"},
@@ -3485,6 +4869,8 @@ bool EnsureFacades() {
         {"useResources:count:usage:", (void *)&NoOpObjU64U64, "v40@0:8r^@16Q24Q32"},
         {"useHeap:", (void *)&NoOpObj, "v24@0:8@16"},
         {"useHeaps:count:", (void *)&NoOpObjU64, "v32@0:8r^@16Q24"},
+        {"executeCommandsInBuffer:withRange:", (void *)&NoOpObjRange, "v40@0:8@16{_NSRange=QQ}24"},
+        {"executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:", (void *)&NoOpObjU64U64, "v40@0:8@16@24Q32"},
         {"endEncoding", (void *)&CompEnd, "v16@0:8"},
     };
     const MethodEntry fallbackM[] = {
@@ -3646,8 +5032,85 @@ bool EnsureFacades() {
     regReflClass("HMRealMetalArrayType", "MTLArrayType", arrReflM, std::size(arrReflM));
     regReflClass("HMRealMetalVertexAttribute", "MTLVertexAttribute", vaReflM, std::size(vaReflM));
 
+    const MethodEntry argEncM[] = {
+        {"device", (void *)&ArgEncDevice, "@16@0:8"},
+        {"label", (void *)&ArgEncLabel, "@16@0:8"},
+        {"setLabel:", (void *)&ArgEncSetLabel, "v24@0:8@16"},
+        {"encodedLength", (void *)&ArgEncEncodedLength, "Q16@0:8"},
+        {"alignment", (void *)&ArgEncAlignment, "Q16@0:8"},
+        {"setArgumentBuffer:offset:", (void *)&ArgEncSetArgumentBufferOffset, "v32@0:8@16Q24"},
+        {"setArgumentBuffer:startOffset:arrayElement:", (void *)&ArgEncSetArgumentBufferArrayElement, "v40@0:8@16Q24Q32"},
+        {"setBuffer:offset:atIndex:", (void *)&ArgEncSetBuffer, "v40@0:8@16Q24Q32"},
+        {"setBuffers:offsets:withRange:", (void *)&ArgEncSetBuffers, "v48@0:8r^@16r^Q24{_NSRange=QQ}32"},
+        {"setTexture:atIndex:", (void *)&ArgEncSetTexture, "v32@0:8@16Q24"},
+        {"setTextures:withRange:", (void *)&ArgEncSetTextures, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setSamplerState:atIndex:", (void *)&ArgEncSetSampler, "v32@0:8@16Q24"},
+        {"setSamplerStates:withRange:", (void *)&ArgEncSetSamplers, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"constantDataAtIndex:", (void *)&ArgEncConstantDataAtIndex, "^v24@0:8Q16"},
+        {"setRenderPipelineState:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setRenderPipelineStates:withRange:", (void *)&ArgEncSetObjectsRange, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setComputePipelineState:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setComputePipelineStates:withRange:", (void *)&ArgEncSetObjectsRange, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setIndirectCommandBuffer:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setIndirectCommandBuffers:withRange:", (void *)&ArgEncSetObjectsRange, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setAccelerationStructure:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setVisibleFunctionTable:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setVisibleFunctionTables:withRange:", (void *)&ArgEncSetObjectsRange, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"setIntersectionFunctionTable:atIndex:", (void *)&ArgEncSetObjectAtIndex, "v32@0:8@16Q24"},
+        {"setIntersectionFunctionTables:withRange:", (void *)&ArgEncSetObjectsRange, "v40@0:8r^@16{_NSRange=QQ}24"},
+        {"newArgumentEncoderForBufferAtIndex:", (void *)&ArgEncNewNestedEncoder, "@24@0:8Q16"},
+        {"dealloc", (void *)&ArgEncDealloc, "v16@0:8"},
+    };
+    const MethodEntry icbM[] = {
+        {"device", (void *)&IcbDevice, "@16@0:8"},
+        {"label", (void *)&IcbLabel, "@16@0:8"},
+        {"setLabel:", (void *)&IcbSetLabel, "v24@0:8@16"},
+        {"size", (void *)&IcbSize, "Q16@0:8"},
+        {"allocatedSize", (void *)&IcbAllocatedSize, "Q16@0:8"},
+        {"gpuResourceID", (void *)&IcbGpuResourceID, "{?=Q}16@0:8"},
+        {"cpuCacheMode", (void *)&RetZeroU64, "Q16@0:8"},
+        {"storageMode", (void *)&RetZeroU64, "Q16@0:8"},
+        {"hazardTrackingMode", (void *)&RetZeroU64, "Q16@0:8"},
+        {"resourceOptions", (void *)&RetZeroU64, "Q16@0:8"},
+        {"isAliasable", (void *)&RetFalse, "B16@0:8"},
+        {"heap", (void *)&RetNil, "@16@0:8"},
+        {"setPurgeableState:", (void *)&TexPurgeable, "Q24@0:8Q16"},
+        {"resetWithRange:", (void *)&IcbResetWithRange, "v32@0:8{_NSRange=QQ}16"},
+        {"indirectRenderCommandAtIndex:", (void *)&IcbRenderCommandAtIndex, "@24@0:8Q16"},
+        {"indirectComputeCommandAtIndex:", (void *)&IcbComputeCommandAtIndex, "@24@0:8Q16"},
+        {"dealloc", (void *)&IcbDealloc, "v16@0:8"},
+    };
+    const MethodEntry icbRenderM[] = {
+        {"setRenderPipelineState:", (void *)&NoOpObj, "v24@0:8@16"},
+        {"setVertexBuffer:offset:atIndex:", (void *)&NoOpObjU64U64, "v40@0:8@16Q24Q32"},
+        {"setVertexBuffer:offset:attributeStride:atIndex:", (void *)&NoOpObjU64U64U64, "v48@0:8@16Q24Q32Q40"},
+        {"setFragmentBuffer:offset:atIndex:", (void *)&NoOpObjU64U64, "v40@0:8@16Q24Q32"},
+        {"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (void *)&NoOpIcbDraw, "v56@0:8Q16Q24Q32Q40Q48"},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", (void *)&NoOpIcbDrawIdx, "v80@0:8Q16Q24Q32@40Q48Q56q64Q72"},
+        {"reset", (void *)&NoOpVoid, "v16@0:8"},
+        {"dealloc", (void *)&IcbCmdDealloc, "v16@0:8"},
+    };
+    const MethodEntry icbComputeM[] = {
+        {"setComputePipelineState:", (void *)&NoOpObj, "v24@0:8@16"},
+        {"setKernelBuffer:offset:atIndex:", (void *)&NoOpObjU64U64, "v40@0:8@16Q24Q32"},
+        {"setKernelBuffer:offset:attributeStride:atIndex:", (void *)&NoOpObjU64U64U64, "v48@0:8@16Q24Q32Q40"},
+        {"concurrentDispatchThreadgroups:threadsPerThreadgroup:", (void *)&NoOpIcbDispatch, "v64@0:8{?=QQQ}16{?=QQQ}40"},
+        {"concurrentDispatchThreads:threadsPerThreadgroup:", (void *)&NoOpIcbDispatch, "v64@0:8{?=QQQ}16{?=QQQ}40"},
+        {"setBarrier", (void *)&NoOpVoid, "v16@0:8"},
+        {"clearBarrier", (void *)&NoOpVoid, "v16@0:8"},
+        {"setThreadgroupMemoryLength:atIndex:", (void *)&NoOpU64U64, "v32@0:8Q16Q24"},
+        {"setStageInRegion:", (void *)&NoOpIcbRegion, "v64@0:8{?={?=QQQ}{?=QQQ}}16"},
+        {"reset", (void *)&NoOpVoid, "v16@0:8"},
+        {"dealloc", (void *)&IcbCmdDealloc, "v16@0:8"},
+    };
+    regReflClass("HMRealMetalArgumentEncoder", nullptr, argEncM, std::size(argEncM), "MTLArgumentEncoder");
+    regReflClass("HMRealMetalIndirectCommandBuffer", "_MTLResource", icbM, std::size(icbM), "MTLIndirectCommandBuffer");
+    regReflClass("HMRealMetalIndirectRenderCommand", nullptr, icbRenderM, std::size(icbRenderM), "MTLIndirectRenderCommand");
+    regReflClass("HMRealMetalIndirectComputeCommand", nullptr, icbComputeM, std::size(icbComputeM), "MTLIndirectComputeCommand");
+
     EnsureMetalLayerBridge();
     InstallFunctionConstantValuesHooks();
+    InstallCoreImageContextGuard();
     r.facadesReady = true;
     static std::atomic<bool> s_tuneLogged {false};
     if (!s_tuneLogged.exchange(true, std::memory_order_relaxed)) {
@@ -3656,6 +5119,542 @@ bool EnsureFacades() {
     }
     return true;
 }
+
+bool EnsureQuartzCoreEntries() {
+    auto &r = R();
+    if (r.entries.currentMediaTime && r.entries.rendererQueueKey) return true;
+    if (!EnsureRuntime()) return false;
+    if (!r.runtime.dlsym) return false;
+    hm::probe::SyncCurrentGuestX18();
+    void *qc = r.runtime.dlopen
+        ? r.runtime.dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 1)
+        : nullptr;
+    void *h = qc ? qc : reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    if (!r.entries.currentMediaTime) {
+        r.entries.currentMediaTime = reinterpret_cast<double (*)()>(
+            r.runtime.dlsym(h, "CACurrentMediaTime"));
+    }
+    if (!r.entries.rendererQueueKey) {
+        if (void *sym = r.runtime.dlsym(h, "kCARendererMetalCommandQueue")) {
+            r.entries.rendererQueueKey = *reinterpret_cast<void **>(sym);
+        }
+    }
+    hm::probe::SyncCurrentGuestX18();
+    if (!r.entries.rendererQueueKey) {
+        r.entries.rendererQueueKey = NsString("kCARendererMetalCommandQueue");
+    }
+    return r.entries.currentMediaTime != nullptr && r.entries.rendererQueueKey != nullptr;
+}
+
+struct CGAffineTransform { double a, b, c, d, tx, ty; };
+
+// Standalone CARenderer renders iOS UIWindowLayer trees with top-down layout
+// (y=0 -> row 0) while keeping OpenGL/bottom-up texture V orientation for
+// layer contents on contentsAreFlipped==YES layers (CGImage, CATintedImage,
+// CABackingStore). Flipping contentsTransform post-flush (with implicit
+// actions disabled) aligns all GPU-composited bitmaps/text upright with zero
+struct StandaloneFlipRecord {
+    CGAffineTransform origCt {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+    CGAffineTransform appliedCt {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+    double appliedFlipY = 0.0;
+    bool swappedGravity = false;
+    std::string origGravity;
+    std::string appliedGravity;
+    bool mirroredCenter = false;
+    CGRect origCenter {{0.0, 0.0}, {1.0, 1.0}};
+    CGRect appliedCenter {{0.0, 0.0}, {1.0, 1.0}};
+    uint64_t lastSeenFrame = 0;
+};
+
+struct StandaloneFlipSession {
+    std::unordered_map<void *, StandaloneFlipRecord> records;
+    uint64_t frameCounter = 0;
+};
+
+static std::mutex g_standaloneFlipMu;
+static std::unordered_map<RendererSessionState *, StandaloneFlipSession> g_standaloneFlipSessions;
+
+static bool AffineClose(const CGAffineTransform &a, const CGAffineTransform &b) {
+    return std::fabs(a.a - b.a) < 1e-3 && std::fabs(a.b - b.b) < 1e-3 &&
+           std::fabs(a.c - b.c) < 1e-3 && std::fabs(a.d - b.d) < 1e-3 &&
+           std::fabs(a.tx - b.tx) < 1e-2 && std::fabs(a.ty - b.ty) < 1e-2;
+}
+
+static bool RectClose(const CGRect &a, const CGRect &b) {
+    return std::fabs(a.origin.x - b.origin.x) < 1e-3 &&
+           std::fabs(a.origin.y - b.origin.y) < 1e-3 &&
+           std::fabs(a.size.width - b.size.width) < 1e-3 &&
+           std::fabs(a.size.height - b.size.height) < 1e-3;
+}
+
+static CGAffineTransform ComposeFlipY(const CGAffineTransform &ct, double flipY) {
+    return CGAffineTransform {
+        ct.a, ct.b, -ct.c, -ct.d,
+        ct.tx + ct.c * flipY,
+        ct.ty + ct.d * flipY
+    };
+}
+
+static const char *SwapVerticalContentsGravityCStr(const char *grav) {
+    if (!grav) return nullptr;
+    if (std::strcmp(grav, "top") == 0) return "bottom";
+    if (std::strcmp(grav, "bottom") == 0) return "top";
+    if (std::strcmp(grav, "topLeft") == 0) return "bottomLeft";
+    if (std::strcmp(grav, "bottomLeft") == 0) return "topLeft";
+    if (std::strcmp(grav, "topRight") == 0) return "bottomRight";
+    if (std::strcmp(grav, "bottomRight") == 0) return "topRight";
+    return nullptr;
+}
+
+// Fast batched standalone layer normalization:
+// 1. Aligns contentsAreFlipped==YES bitmaps/text upright with zero CPU re-rasterization
+//    and without disturbing layout or hit-testing.
+// 2. Upgrades vector/procedural layers (CAShapeLayer, CATextLayer, CAGradientLayer) and
+//    shouldRasterize layers stuck at 1x scale to native Retina displayScale.
+size_t NormalizeStandaloneLayerContentsOrientation(void *rootLayer, double displayScale, uint32_t frameDiagIdx) {
+    if (!rootLayer) return 0;
+    auto &r = R();
+    if (!r.runtime.dlsym) return 0;
+
+    struct FlipSyms {
+        RendererSessionState *session = nullptr;
+        MsgSendFn msgSend = nullptr;
+        unsigned long (*cfGetTypeID)(const void *) = nullptr;
+        void *(*cfCopyTypeIDDesc)(unsigned long) = nullptr;
+        void (*cfRelease)(const void *) = nullptr;
+        unsigned long (*cgImageGetTypeID)() = nullptr;
+        unsigned long (*ioSurfGetTypeID)() = nullptr;
+        unsigned long (*caImgQueueGetTypeID)() = nullptr;
+        const char *(*objGetClassName)(void *) = nullptr;
+        unsigned long cgImgTid = 0;
+        unsigned long ioSurfTid = 0;
+        unsigned long caImgQueueTid = 0;
+        void *metalLayerCls = nullptr;
+        void *eaglLayerCls = nullptr;
+        void *backdropLayerCls = nullptr;
+        void *portalLayerCls = nullptr;
+        void *layerHostCls = nullptr;
+        void *sdfLayerCls = nullptr;
+        void *sdfElemLayerCls = nullptr;
+        void *transformLayerCls = nullptr;
+        void *shapeLayerCls = nullptr;
+        void *textLayerCls = nullptr;
+        void *gradientLayerCls = nullptr;
+        void *txCls = nullptr;
+        void *selBegin = nullptr;
+        void *selCommit = nullptr;
+        void *selSetDisableActions = nullptr;
+        void *selIsHidden = nullptr;
+        void *selNeedsDisplay = nullptr;
+        void *selContents = nullptr;
+        void *selContentsAreFlipped = nullptr;
+        void *selBounds = nullptr;
+        void *selContentsTransform = nullptr;
+        void *selSetContentsTransform = nullptr;
+        void *selContentsGravity = nullptr;
+        void *selSetContentsGravity = nullptr;
+        void *selContentsCenter = nullptr;
+        void *selSetContentsCenter = nullptr;
+        void *selContentsScale = nullptr;
+        void *selSetContentsScale = nullptr;
+        void *selShouldRasterize = nullptr;
+        void *selRasterizationScale = nullptr;
+        void *selSetRasterizationScale = nullptr;
+        void *selMask = nullptr;
+        void *selSublayers = nullptr;
+        void *selCount = nullptr;
+        void *selObjectAtIndex = nullptr;
+        void *selUTF8String = nullptr;
+        void *kResizeGravity = nullptr;
+        std::unordered_map<void *, uint8_t> classFlags;
+    };
+    static thread_local FlipSyms s {};
+    if (s.session != &r) {
+        s = {};
+        s.session = &r;
+        s.msgSend = GetMsgSend();
+        void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        hm::probe::SyncCurrentGuestX18();
+        s.cfGetTypeID = reinterpret_cast<unsigned long (*)(const void *)>(r.runtime.dlsym(rtldDefault, "CFGetTypeID"));
+        s.cfCopyTypeIDDesc = reinterpret_cast<void *(*)(unsigned long)>(r.runtime.dlsym(rtldDefault, "CFCopyTypeIDDescription"));
+        s.cfRelease = reinterpret_cast<void (*)(const void *)>(r.runtime.dlsym(rtldDefault, "CFRelease"));
+        s.cgImageGetTypeID = reinterpret_cast<unsigned long (*)()>(r.runtime.dlsym(rtldDefault, "CGImageGetTypeID"));
+        s.ioSurfGetTypeID = reinterpret_cast<unsigned long (*)()>(r.runtime.dlsym(rtldDefault, "IOSurfaceGetTypeID"));
+        s.caImgQueueGetTypeID = reinterpret_cast<unsigned long (*)()>(r.runtime.dlsym(rtldDefault, "CAImageQueueGetTypeID"));
+        s.objGetClassName = reinterpret_cast<const char *(*)(void *)>(r.runtime.dlsym(rtldDefault, "object_getClassName"));
+        if (s.cgImageGetTypeID) s.cgImgTid = s.cgImageGetTypeID();
+        if (s.ioSurfGetTypeID) s.ioSurfTid = s.ioSurfGetTypeID();
+        if (s.caImgQueueGetTypeID) s.caImgQueueTid = s.caImgQueueGetTypeID();
+        hm::probe::SyncCurrentGuestX18();
+        s.metalLayerCls = Cls("CAMetalLayer");
+        s.eaglLayerCls = Cls("CAEAGLLayer");
+        s.backdropLayerCls = Cls("CABackdropLayer");
+        s.portalLayerCls = Cls("CAPortalLayer");
+        s.layerHostCls = Cls("CALayerHost");
+        s.sdfLayerCls = Cls("CASDFLayer");
+        s.sdfElemLayerCls = Cls("CASDFElementLayer");
+        s.transformLayerCls = Cls("CATransformLayer");
+        s.shapeLayerCls = Cls("CAShapeLayer");
+        s.textLayerCls = Cls("CATextLayer");
+        s.gradientLayerCls = Cls("CAGradientLayer");
+        s.txCls = Cls("CATransaction");
+        s.selBegin = Sel("begin");
+        s.selCommit = Sel("commit");
+        s.selSetDisableActions = Sel("setDisableActions:");
+        s.selIsHidden = Sel("isHidden");
+        s.selNeedsDisplay = Sel("needsDisplay");
+        s.selContents = Sel("contents");
+        s.selContentsAreFlipped = Sel("contentsAreFlipped");
+        s.selBounds = Sel("bounds");
+        s.selContentsTransform = Sel("contentsTransform");
+        s.selSetContentsTransform = Sel("setContentsTransform:");
+        s.selContentsGravity = Sel("contentsGravity");
+        s.selSetContentsGravity = Sel("setContentsGravity:");
+        s.selContentsCenter = Sel("contentsCenter");
+        s.selSetContentsCenter = Sel("setContentsCenter:");
+        s.selContentsScale = Sel("contentsScale");
+        s.selSetContentsScale = Sel("setContentsScale:");
+        s.selShouldRasterize = Sel("shouldRasterize");
+        s.selRasterizationScale = Sel("rasterizationScale");
+        s.selSetRasterizationScale = Sel("setRasterizationScale:");
+        s.selMask = Sel("mask");
+        s.selSublayers = Sel("sublayers");
+        s.selCount = Sel("count");
+        s.selObjectAtIndex = Sel("objectAtIndex:");
+        s.selUTF8String = Sel("UTF8String");
+        s.classFlags.reserve(64);
+    }
+    const MsgSendFn msgSend = s.msgSend;
+    if (!msgSend) return 0;
+
+    constexpr uint8_t kClassSkipContents = 1u << 0;
+    constexpr uint8_t kClassVectorLayer = 1u << 1;
+    auto classifyLayerClass = [&](void *cls) -> uint8_t {
+        if (!cls) return 0;
+        auto it = s.classFlags.find(cls);
+        if (__builtin_expect(it != s.classFlags.end(), 1)) return it->second;
+        uint8_t flags = 0;
+        void *curCls = cls;
+        for (int hop = 0; hop < 8 && curCls; ++hop) {
+            if ((s.metalLayerCls && curCls == s.metalLayerCls) ||
+                (s.eaglLayerCls && curCls == s.eaglLayerCls) ||
+                (s.backdropLayerCls && curCls == s.backdropLayerCls) ||
+                (s.portalLayerCls && curCls == s.portalLayerCls) ||
+                (s.layerHostCls && curCls == s.layerHostCls) ||
+                (s.sdfLayerCls && curCls == s.sdfLayerCls) ||
+                (s.sdfElemLayerCls && curCls == s.sdfElemLayerCls) ||
+                (s.transformLayerCls && curCls == s.transformLayerCls)) {
+                flags |= kClassSkipContents;
+                break;
+            }
+            if ((s.shapeLayerCls && curCls == s.shapeLayerCls) ||
+                (s.textLayerCls && curCls == s.textLayerCls) ||
+                (s.gradientLayerCls && curCls == s.gradientLayerCls)) {
+                flags |= kClassVectorLayer;
+            }
+            if (!r.runtime.class_getSuperclass) break;
+            curCls = r.runtime.class_getSuperclass(curCls);
+        }
+        s.classFlags.emplace(cls, flags);
+        return flags;
+    };
+
+    static std::atomic<uint32_t> s_flipLogs {0};
+    const bool collectDiag = s_flipLogs.load(std::memory_order_relaxed) < 12;
+    const bool enforceRetina = std::isfinite(displayScale) && displayScale > 1.05 && displayScale <= 6.0;
+
+    std::unique_lock<std::mutex> flipLock(g_standaloneFlipMu);
+    auto &flipSess = g_standaloneFlipSessions[&r];
+    const uint64_t curFrame = ++flipSess.frameCounter;
+
+    bool txOpened = false;
+    auto ensureTx = [&]() {
+        if (!txOpened && s.txCls) {
+            MsgFastVoid(msgSend, s.txCls, s.selBegin);
+            MsgFastVoid(msgSend, s.txCls, s.selSetDisableActions, true);
+            txOpened = true;
+        }
+    };
+
+    size_t flippedCount = 0;
+    size_t scaleUpgradedCount = 0;
+    size_t alreadyFlippedCount = 0;
+    size_t cgImgCount = 0;
+    size_t tintedCount = 0;
+    size_t backingCount = 0;
+    size_t otherCount = 0;
+    size_t needsDisplayCount = 0;
+    double sampleAfterD = 0.0;
+    double sampleAfterTy = 0.0;
+    double sampleBackingAfterD = 0.0;
+    double sampleBackingAfterTy = 0.0;
+    bool hasBackingSample = false;
+
+    static thread_local std::vector<std::pair<void *, int>> stack;
+    static thread_local std::unordered_set<void *> visited;
+    stack.clear();
+    visited.clear();
+    if (stack.capacity() < 256) stack.reserve(256);
+    if (visited.bucket_count() < 512) visited.reserve(512);
+
+    hm::probe::SyncCurrentGuestX18();
+    stack.emplace_back(rootLayer, 0);
+    while (!stack.empty()) {
+        auto [cur, depth] = stack.back();
+        stack.pop_back();
+        if (!cur || depth > 128 || visited.size() >= 16384) continue;
+        if (!visited.insert(cur).second) continue;
+
+        if (depth > 0 && MsgFast<uint8_t>(msgSend, cur, s.selIsHidden) != 0) {
+            continue;
+        }
+
+        void *cls = r.runtime.object_getClass ? r.runtime.object_getClass(cur) : nullptr;
+        const uint8_t clsFlags = classifyLayerClass(cls);
+        const bool skipContents = (clsFlags & kClassSkipContents) != 0;
+
+        // Upgrade procedural vector layers (CAShapeLayer, CATextLayer, CAGradientLayer) and
+        // shouldRasterize layers stuck at 1x scale so text/vector paths/gradients render crisp.
+        if (enforceRetina) {
+            if ((clsFlags & kClassVectorLayer) != 0) {
+                const double cs = MsgFast<double>(msgSend, cur, s.selContentsScale);
+                if (cs > 0.0 && cs < displayScale - 0.1) {
+                    ensureTx();
+                    MsgFastVoid(msgSend, cur, s.selSetContentsScale, displayScale);
+                    ++scaleUpgradedCount;
+                }
+            }
+            if (MsgFast<uint8_t>(msgSend, cur, s.selShouldRasterize) != 0) {
+                const double rs = MsgFast<double>(msgSend, cur, s.selRasterizationScale);
+                if (rs > 0.0 && rs < displayScale - 0.1) {
+                    ensureTx();
+                    MsgFastVoid(msgSend, cur, s.selSetRasterizationScale, displayScale);
+                    ++scaleUpgradedCount;
+                }
+            }
+        }
+
+        bool qualifiesForFlip = false;
+        void *contents = nullptr;
+        unsigned long tid = 0;
+        CGRect b {};
+
+        if (!skipContents) {
+            if (collectDiag && MsgFast<uint8_t>(msgSend, cur, s.selNeedsDisplay) != 0) {
+                ++needsDisplayCount;
+            }
+            contents = MsgFast<void *>(msgSend, cur, s.selContents);
+            if (contents) {
+                if (s.cfGetTypeID) {
+                    tid = s.cfGetTypeID(contents);
+                }
+                const bool isIOSurf = (s.ioSurfTid != 0 && tid == s.ioSurfTid);
+                const bool isImgQueue = (s.caImgQueueTid != 0 && tid == s.caImgQueueTid);
+                if (!isIOSurf && !isImgQueue && MsgFast<uint8_t>(msgSend, cur, s.selContentsAreFlipped) != 0) {
+                    b = MsgFast<CGRect>(msgSend, cur, s.selBounds);
+                    if (b.size.height > 0.0) {
+                        qualifiesForFlip = true;
+                    }
+                }
+            }
+        }
+
+        auto recIt = flipSess.records.find(cur);
+        if (qualifiesForFlip) {
+            const CGAffineTransform ct = MsgFast<CGAffineTransform>(msgSend, cur, s.selContentsTransform);
+            const double flipY = 2.0 * b.origin.y + b.size.height;
+            bool flippedNow = false;
+            StandaloneFlipRecord *rec = nullptr;
+
+            if (recIt != flipSess.records.end()) {
+                rec = &recIt->second;
+                rec->lastSeenFrame = curFrame;
+                if (AffineClose(ct, rec->appliedCt)) {
+                    if (std::fabs(rec->appliedFlipY - flipY) > 0.01) {
+                        const CGAffineTransform desired = ComposeFlipY(rec->origCt, flipY);
+                        ensureTx();
+                        MsgFastVoid(msgSend, cur, s.selSetContentsTransform, desired);
+                        rec->appliedCt = desired;
+                        rec->appliedFlipY = flipY;
+                        flippedNow = true;
+                    } else {
+                        ++alreadyFlippedCount;
+                    }
+                } else if (ct.d > 0.0) {
+                    const CGAffineTransform desired = ComposeFlipY(ct, flipY);
+                    ensureTx();
+                    MsgFastVoid(msgSend, cur, s.selSetContentsTransform, desired);
+                    rec->origCt = ct;
+                    rec->appliedCt = desired;
+                    rec->appliedFlipY = flipY;
+                    flippedNow = true;
+                } else if (ct.d < 0.0) {
+                    ++alreadyFlippedCount;
+                }
+            } else if (ct.d > 0.0) {
+                const CGAffineTransform desired = ComposeFlipY(ct, flipY);
+                ensureTx();
+                MsgFastVoid(msgSend, cur, s.selSetContentsTransform, desired);
+                auto [it, _] = flipSess.records.emplace(cur, StandaloneFlipRecord {});
+                rec = &it->second;
+                rec->origCt = ct;
+                rec->appliedCt = desired;
+                rec->appliedFlipY = flipY;
+                rec->lastSeenFrame = curFrame;
+                flippedNow = true;
+            } else if (ct.d < 0.0) {
+                ++alreadyFlippedCount;
+            }
+
+            if (rec) {
+                if (void *gravObj = MsgFast<void *>(msgSend, cur, s.selContentsGravity)) {
+                    if (gravObj != s.kResizeGravity) {
+                        const char *gravStr = MsgFast<const char *>(msgSend, gravObj, s.selUTF8String);
+                        if (gravStr) {
+                            if (!s.kResizeGravity && std::strcmp(gravStr, "resize") == 0) {
+                                s.kResizeGravity = gravObj;
+                                rec->swappedGravity = false;
+                            } else if (!rec->swappedGravity || std::strcmp(gravStr, rec->appliedGravity.c_str()) != 0) {
+                                if (const char *swapped = SwapVerticalContentsGravityCStr(gravStr)) {
+                                    ensureTx();
+                                    MsgFastVoid(msgSend, cur, s.selSetContentsGravity, NsString(swapped));
+                                    rec->swappedGravity = true;
+                                    rec->origGravity = gravStr;
+                                    rec->appliedGravity = swapped;
+                                } else {
+                                    rec->swappedGravity = false;
+                                }
+                            }
+                        }
+                    } else {
+                        rec->swappedGravity = false;
+                    }
+                }
+                const CGRect cc = MsgFast<CGRect>(msgSend, cur, s.selContentsCenter);
+                if (cc.size.height > 1e-4 && cc.size.height < 1.0 - 1e-4) {
+                    const double mirroredY = 1.0 - (cc.origin.y + cc.size.height);
+                    if (std::fabs(mirroredY - cc.origin.y) > 1e-3 &&
+                            (!rec->mirroredCenter || !RectClose(cc, rec->appliedCenter))) {
+                        const double clampedY = std::max(0.0, std::min(1.0 - cc.size.height, mirroredY));
+                        const CGRect desiredCc {{cc.origin.x, clampedY}, cc.size};
+                        ensureTx();
+                        MsgFastVoid(msgSend, cur, s.selSetContentsCenter, desiredCc);
+                        rec->mirroredCenter = true;
+                        rec->origCenter = cc;
+                        rec->appliedCenter = desiredCc;
+                    }
+                }
+            }
+
+            if (flippedNow) {
+                if (collectDiag) {
+                    const bool isCGImg = (s.cgImgTid != 0 && tid == s.cgImgTid);
+                    const char *clsName = s.objGetClassName ? s.objGetClassName(contents) : nullptr;
+                    const bool isTinted = (clsName && std::strcmp(clsName, "CATintedImage") == 0);
+                    bool isBacking = false;
+                    if (!isCGImg && !isTinted) {
+                        if (clsName && (std::strcmp(clsName, "CABackingStore") == 0 ||
+                            std::strstr(clsName, "Backing") != nullptr)) {
+                            isBacking = true;
+                        } else if (tid && s.cfCopyTypeIDDesc) {
+                            void *desc = s.cfCopyTypeIDDesc(tid);
+                            if (desc) {
+                                const char *cfDesc = MsgFast<const char *>(msgSend, desc, s.selUTF8String);
+                                if (cfDesc && (std::strstr(cfDesc, "CABackingStore") != nullptr ||
+                                    std::strstr(cfDesc, "Backing") != nullptr)) {
+                                    isBacking = true;
+                                }
+                                if (s.cfRelease) s.cfRelease(desc);
+                            }
+                        }
+                    }
+                    if (isCGImg) ++cgImgCount;
+                    else if (isTinted) ++tintedCount;
+                    else if (isBacking) ++backingCount;
+                    else ++otherCount;
+
+                    if (flippedCount == 0) {
+                        const CGAffineTransform after = MsgFast<CGAffineTransform>(msgSend, cur, s.selContentsTransform);
+                        sampleAfterD = after.d;
+                        sampleAfterTy = after.ty;
+                    }
+                    if (isBacking && !hasBackingSample) {
+                        const CGAffineTransform after = MsgFast<CGAffineTransform>(msgSend, cur, s.selContentsTransform);
+                        sampleBackingAfterD = after.d;
+                        sampleBackingAfterTy = after.ty;
+                        hasBackingSample = true;
+                    }
+                }
+                ++flippedCount;
+            }
+        } else if (recIt != flipSess.records.end()) {
+            const StandaloneFlipRecord &rec = recIt->second;
+            const CGAffineTransform ct = MsgFast<CGAffineTransform>(msgSend, cur, s.selContentsTransform);
+            if (AffineClose(ct, rec.appliedCt)) {
+                ensureTx();
+                MsgFastVoid(msgSend, cur, s.selSetContentsTransform, rec.origCt);
+            }
+            if (rec.swappedGravity) {
+                if (void *gravObj = MsgFast<void *>(msgSend, cur, s.selContentsGravity)) {
+                    const char *gravStr = MsgFast<const char *>(msgSend, gravObj, s.selUTF8String);
+                    if (gravStr && std::strcmp(gravStr, rec.appliedGravity.c_str()) == 0) {
+                        ensureTx();
+                        MsgFastVoid(msgSend, cur, s.selSetContentsGravity, NsString(rec.origGravity.c_str()));
+                    }
+                }
+            }
+            if (rec.mirroredCenter) {
+                const CGRect cc = MsgFast<CGRect>(msgSend, cur, s.selContentsCenter);
+                if (RectClose(cc, rec.appliedCenter)) {
+                    ensureTx();
+                    MsgFastVoid(msgSend, cur, s.selSetContentsCenter, rec.origCenter);
+                }
+            }
+            flipSess.records.erase(recIt);
+        }
+
+        if (void *mask = MsgFast<void *>(msgSend, cur, s.selMask)) {
+            if (mask != cur) stack.emplace_back(mask, depth + 1);
+        }
+        if (void *subs = MsgFast<void *>(msgSend, cur, s.selSublayers)) {
+            const uint64_t cnt = MsgFast<uint64_t>(msgSend, subs, s.selCount);
+            for (uint64_t i = 0; i < cnt && i < 4096; ++i) {
+                if (void *child = MsgFast<void *>(msgSend, subs, s.selObjectAtIndex, i)) {
+                    stack.emplace_back(child, depth + 1);
+                }
+            }
+        }
+    }
+
+    if ((curFrame & 0xFFu) == 0 && flipSess.records.size() > 256) {
+        for (auto it = flipSess.records.begin(); it != flipSess.records.end(); ) {
+            if (curFrame - it->second.lastSeenFrame > 600) {
+                it = flipSess.records.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    if (txOpened && s.txCls) {
+        MsgFastVoid(msgSend, s.txCls, s.selCommit);
+    }
+    hm::probe::SyncCurrentGuestX18();
+
+    if ((flippedCount > 0 || scaleUpgradedCount > 0 || frameDiagIdx == 0 || frameDiagIdx == 10) &&
+            s_flipLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "[TUNE] ca_flip_contents_ct frame=%{public}u flipped=%{public}zu scaleUp=%{public}zu already=%{public}zu (cgImg=%{public}zu tinted=%{public}zu backing=%{public}zu other=%{public}zu needsDisp=%{public}zu) after=(d=%{public}.2f ty=%{public}.2f) backingAfter=(d=%{public}.2f ty=%{public}.2f)",
+            frameDiagIdx, flippedCount, scaleUpgradedCount, alreadyFlippedCount, cgImgCount, tintedCount, backingCount,
+            otherCount, needsDisplayCount, sampleAfterD, sampleAfterTy,
+            sampleBackingAfterD, sampleBackingAfterTy);
+    }
+    return flippedCount + scaleUpgradedCount;
+}
+
+thread_local HmVkSwapchainPresentFn t_swapchainPresentFn = nullptr;
+thread_local const uint32_t *t_layerRegions = nullptr;
+thread_local size_t t_layerRegionCount = 0;
 
 } // namespace
 
@@ -3694,28 +5693,76 @@ bool hm_ca_renderer_flush_metal_layers() {
 
 void hm_ca_renderer_cleanup_session() {
     hm_gpu_pid_cleanup(CurrentPid());
+    g_anyGlassRegistered.store(hm_gpu_glass_has_any(), std::memory_order_release);
+    ClearTlsActiveEncoder();
     auto &r = R();
+    if (r.layerTarget.pendingFence) {
+        hm_metal_objc_command_buffer_release(r.layerTarget.pendingFence);
+        r.layerTarget.pendingFence = 0;
+        r.layerTarget.fencesReleased.fetch_add(1, std::memory_order_relaxed);
+    }
+    r.layerTarget.renderer = nullptr;
+    r.layerTarget.texture = nullptr;
+    r.layerTarget.textureAlt = nullptr;
+    r.layerTarget.queue = nullptr;
+    r.layerTarget.root = nullptr;
+    r.layerTarget.context = nullptr;
+    r.layerTarget.width = 0;
+    r.layerTarget.height = 0;
+    r.layerTarget.logicalWidth = 0;
+    r.layerTarget.logicalHeight = 0;
+    r.layerTarget.busy.store(false, std::memory_order_release);
+    r.layerTarget.poisoned.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(r.handleMutex);
     for (auto &kv : r.handles) ReleaseRustHandle(kv.second.kind, kv.second.handle);
     r.handles.clear();
     InvalidateHandleCache();
+    {
+        std::lock_guard<std::mutex> flipLock(g_standaloneFlipMu);
+        g_standaloneFlipSessions.erase(&r);
+    }
 }
 
 bool hm_ca_renderer_supports_native_liquid_glass() {
-    // Maleoon 920C lacks VK_EXT_rasterization_order_attachment_access & pixel interlock,
-    // so return false to activate Harmonios's native Rust Dual-Kawase blur + Liquid Glass SDF pass.
-    return false;
+    static std::atomic<int> cached {-1};
+    const int v = cached.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    uint64_t devHandle = 0;
+    auto &r = R();
+    if (r.defaultDevice) {
+        devHandle = HandleOf(r.defaultDevice);
+    }
+    bool releaseShared = false;
+    if (!devHandle) {
+        devHandle = hm_metal_objc_get_shared_device();
+        releaseShared = (devHandle != 0);
+    }
+    if (!devHandle) return false;
+    const bool supported = hm_metal_objc_device_supports_framebuffer_fetch(devHandle);
+    if (releaseShared) {
+        hm_metal_objc_device_release(devHandle);
+    }
+    cached.store(supported ? 1 : 0, std::memory_order_release);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+        "Native Apple Liquid Glass (FramebufferFetch) supported=%{public}d", int(supported));
+    return supported;
 }
 
 uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlassDescriptor *desc) {
-    return hm_gpu_glass_alloc_or_update(CurrentPid(), existingId, desc);
+    const uint8_t id = hm_gpu_glass_alloc_or_update(CurrentPid(), existingId, desc);
+    if (id != 0) g_anyGlassRegistered.store(true, std::memory_order_release);
+    return id;
 }
-bool hm_ca_glass_has_any() { return hm_gpu_glass_has_any(); }
+bool hm_ca_glass_has_any() {
+    const bool has = hm_gpu_glass_has_any();
+    g_anyGlassRegistered.store(has, std::memory_order_release);
+    return has;
+}
 void hm_ca_glass_set_occluder_top_y(float topY) { hm_gpu_glass_set_occluder_top_y(CurrentPid(), topY); }
 bool hm_ca_glass_take_dirty() { return hm_gpu_glass_take_dirty(); }
 void hm_ca_glass_get_target_size(uint32_t *outW, uint32_t *outH) { hm_gpu_glass_get_target_size(outW, outH); }
 
-// Legacy single-app / probe stubs (kept only for linker ABI compatibility with scene_guard / scene_refresh)
+// Legacy probe stubs (kept for linker ABI compatibility with scene_guard)
 int hm_ca_renderer_probe(char *json, size_t len) {
     if (json && len) std::snprintf(json, len, "{\"status\":\"removed-legacy-probe\"}");
     return -1;
@@ -3724,32 +5771,421 @@ int hm_ca_renderer_probe_scene1(char *j, size_t l) { return hm_ca_renderer_probe
 int hm_ca_renderer_probe_scene2(char *j, size_t l) { return hm_ca_renderer_probe(j, l); }
 int hm_ca_renderer_probe_scene3(char *j, size_t l) { return hm_ca_renderer_probe(j, l); }
 
-int hm_ca_renderer_render_layer(void *, void *, uint32_t, uint32_t, double, double,
-    uint8_t *, size_t, char *err, size_t errLen) {
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
+    double logicalWidth, double logicalHeight, uint8_t *output, size_t outputSize,
+    char *err, size_t errLen) {
+    auto fail = [&](const std::string &message) {
+        if (err && errLen) {
+            const size_t count = std::min(message.size(), errLen - 1);
+            std::memcpy(err, message.data(), count);
+            err[count] = '\0';
+        }
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+            "real layer render failed: %{public}s", message.c_str());
+        return 1;
+    };
+
+    if (!rootLayer || !width || !height ||
+            !std::isfinite(logicalWidth) || !std::isfinite(logicalHeight) ||
+            logicalWidth <= 0.0 || logicalHeight <= 0.0 ||
+            !std::isfinite(width / logicalWidth) || !std::isfinite(height / logicalHeight) ||
+            (output && outputSize < static_cast<size_t>(width) * height * 4)) {
+        return fail("invalid layer render arguments");
+    }
+
+    if (!hm_ca_renderer_register_default_metal_device() || !EnsureQuartzCoreEntries()) {
+        return fail("could not initialize real CARenderer Metal/QuartzCore facade");
+    }
+    (void)hm_ca_renderer_flush_metal_layers();
+
+    auto &r = R();
+    auto &target = r.layerTarget;
+    if (target.poisoned.load(std::memory_order_acquire)) {
+        return fail("layer target is poisoned by an earlier incomplete render");
+    }
+    bool expected = false;
+    if (!target.busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return fail("layer target is already rendering");
+    }
+    struct RenderGuard {
+        hm::graphics::LayerRenderTarget &t;
+        ~RenderGuard() { t.busy.store(false, std::memory_order_release); }
+    } renderGuard {target};
+
+    auto failClean = [&](const std::string &message) -> int {
+        target.poisoned.store(false, std::memory_order_release);
+        return fail(message);
+    };
+
+    void *poolCls = Cls("NSAutoreleasePool");
+    struct AutoreleasePoolGuard {
+        void *pool;
+        ~AutoreleasePoolGuard() { if (pool) MsgVoid(pool, "drain"); }
+    } poolGuard {poolCls ? Msg<void *>(Msg<void *>(poolCls, "alloc"), "init") : nullptr};
+    if (!poolGuard.pool) {
+        return failClean("could not create layer autorelease pool");
+    }
+
+    if (!target.queue) {
+        target.queue = Msg<void *>(r.defaultDevice, "newCommandQueue");
+        if (!target.queue || KindOf(target.queue) != FacadeKind::Queue) {
+            target.queue = nullptr;
+            return failClean("could not create real command queue");
+        }
+    }
+
+    const uint64_t frameCount = target.frames.load(std::memory_order_relaxed);
+    bool targetNeedsFullFrame = (frameCount < 2) || (output != nullptr);
+    if (hm::probe::CurrentSession().guestSurfaceNeedsPresent.exchange(false, std::memory_order_acq_rel)) {
+        targetNeedsFullFrame = true;
+    }
+    if (hm_gpu_glass_take_dirty()) {
+        targetNeedsFullFrame = true;
+    }
+    bool geometryChanged = false;
+    const bool needSharedForOutput =
+        (target.texture && output != nullptr && TexStorage(target.texture, nullptr) != 0);
+    if (!target.texture || target.width != width || target.height != height || needSharedForOutput) {
+        if (needSharedForOutput) {
+            static std::atomic<uint32_t> s_sharedRecreateLogs {0};
+            const uint32_t n = s_sharedRecreateLogs.fetch_add(1, std::memory_order_relaxed);
+            if (n < 8 || (n % 120) == 0) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+                    "Recreating CARenderer target %{public}ux%{public}u as StorageMode::Shared for CPU readback fallback",
+                    width, height);
+            }
+        }
+        targetNeedsFullFrame = true;
+        geometryChanged = true;
+        const uint64_t devH = HandleOf(r.defaultDevice);
+        // Use device-local MTLStorageModePrivate (2) for direct Vulkan swapchain targets to
+        // unlock AFBC lossless compression & optimal tiling on Maleoon 920C; fall back to
+        // MTLStorageModeShared (0) only when CPU pixel readback is explicitly requested.
+        static const bool forceSharedTarget = [] {
+            const char *v = std::getenv("HM_CA_SHARED_TARGET");
+            return v && v[0] == '1';
+        }();
+        const uint64_t storageMode =
+            (!forceSharedTarget && t_swapchainPresentFn != nullptr && output == nullptr) ? 2ULL : 0ULL;
+        // MTLTextureType2D = 2, MTLPixelFormatBGRA8Unorm = 80,
+        // MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget = 5,
+        // Identity swizzle = (Red=2, Green=3, Blue=4, Alpha=5) -> 0x05040302U.
+        const uint64_t texH = hm_metal_objc_device_new_texture_ex2(
+            devH, width, height, 1, 1, 1, 1, 2, 5, 80, storageMode, 0x05040302U);
+        if (!texH) {
+            return failClean("could not create layer target texture: " + LastRustError());
+        }
+        hm_gpu_texture_register(texH, 0, width, height, 80);
+        void *texture = MakeFacade(FacadeKind::Texture, texH, r.defaultDevice);
+        if (!texture || KindOf(texture) != FacadeKind::Texture) {
+            return failClean("could not wrap layer target texture facade");
+        }
+        CacheTexInfoOnHandle(texture, width, height, 1, 1, 1, 1, 2, 80, 5, storageMode);
+        {
+            std::lock_guard<std::mutex> lock(r.handleMutex);
+            r.handles.at(texture).geometry = {
+                width / logicalWidth, height / logicalHeight, width, height};
+        }
+        if (target.renderer) {
+            MsgVoid(target.renderer, "setDestination:", texture);
+        }
+        void *previous = target.texture;
+        target.texture = texture;
+        target.width = width;
+        target.height = height;
+        target.textureCreates.fetch_add(1, std::memory_order_relaxed);
+        if (previous) {
+            MsgVoid(previous, "release");
+        }
+    }
+    if (target.logicalWidth != logicalWidth || target.logicalHeight != logicalHeight) {
+        geometryChanged = true;
+    }
+    if (geometryChanged && target.texture) {
+        std::lock_guard<std::mutex> lock(r.handleMutex);
+        if (auto it = r.handles.find(target.texture); it != r.handles.end()) {
+            it->second.geometry = {
+                width / logicalWidth, height / logicalHeight, width, height};
+        }
+    }
+
+    if (!target.renderer) {
+        targetNeedsFullFrame = true;
+        void *dictCls = Cls("NSDictionary");
+        void *caRendererCls = Cls("CARenderer");
+        void *options = (dictCls && r.entries.rendererQueueKey)
+            ? Msg<void *>(dictCls, "dictionaryWithObject:forKey:", target.queue, r.entries.rendererQueueKey)
+            : nullptr;
+        void *created = (caRendererCls && options)
+            ? Msg<void *>(caRendererCls, "rendererWithMTLTexture:options:", target.texture, options)
+            : nullptr;
+        if (!created) {
+            return failClean("could not create CARenderer for real layer");
+        }
+        target.renderer = Msg<void *>(created, "retain");
+        if (!target.renderer) {
+            return failClean("could not retain CARenderer");
+        }
+        target.rendererCreates.fetch_add(1, std::memory_order_relaxed);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "Created reusable CARenderer for standalone layer target %{public}ux%{public}u (logical %{public}.1fx%{public}.1f)",
+            width, height, logicalWidth, logicalHeight);
+    }
+
+    void *renderer = target.renderer;
+    (void)sceneContext;
+    void *liveLayer = Msg<void *>(renderer, "layer");
+    if (target.root != rootLayer || liveLayer != rootLayer) {
+        targetNeedsFullFrame = true;
+        MsgVoid(renderer, "setLayer:", rootLayer);
+        target.root = rootLayer;
+        target.context = Msg<void *>(rootLayer, "context");
+    }
+    if (target.logicalWidth != logicalWidth || target.logicalHeight != logicalHeight) {
+        targetNeedsFullFrame = true;
+        MsgVoid(renderer, "setBounds:", CGRect{{0.0, 0.0}, {logicalWidth, logicalHeight}});
+        target.logicalWidth = logicalWidth;
+        target.logicalHeight = logicalHeight;
+    }
+
+    if (void *txCls = Cls("CATransaction")) {
+        MsgVoid(txCls, "flush");
+    }
+
+    static std::atomic<uint32_t> s_caDiagCount {0};
+    const uint32_t diagIdx = s_caDiagCount.fetch_add(1, std::memory_order_relaxed);
+    if (!hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+        const double displayScale = std::max(width / logicalWidth, height / logicalHeight);
+        if (NormalizeStandaloneLayerContentsOrientation(rootLayer, displayScale, diagIdx) > 0) {
+            targetNeedsFullFrame = true;
+            if (void *txCls = Cls("CATransaction")) {
+                MsgVoid(txCls, "flush");
+            }
+        }
+    }
+
+    hm::probe::SyncCurrentGuestX18();
+    const double frameTime = r.entries.currentMediaTime();
+    hm::probe::SyncCurrentGuestX18();
+
+    static const bool skipCleanFrameEnabled = [] {
+        const char *v = std::getenv("HM_CA_SKIP_CLEAN_FRAME");
+        return !(v && v[0] == '0');
+    }();
+    static const bool partialUpdateEnabled = [] {
+        const char *v = std::getenv("HM_CA_PARTIAL_UPDATE");
+        return !(v && v[0] == '0');
+    }();
+
+    // Guard against a guest signal longjmping out mid-frame inside CARenderer.
+    target.poisoned.store(true, std::memory_order_release);
+    MsgVoid(renderer, "beginFrameAtTime:timeStamp:", frameTime, static_cast<void *>(nullptr));
+
+    const CGRect naturalUpd = Msg<CGRect>(renderer, "updateBounds");
+    const bool naturalEmpty =
+        !std::isfinite(naturalUpd.size.width) || !std::isfinite(naturalUpd.size.height) ||
+        naturalUpd.size.width <= 0.0 || naturalUpd.size.height <= 0.0;
+
+    if (naturalEmpty && !targetNeedsFullFrame && t_layerRegionCount == 0 &&
+            output == nullptr && skipCleanFrameEnabled) {
+        MsgVoid(renderer, "endFrame");
+        DrainReadyCommandBuffers();
+        target.poisoned.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    bool usingPartialUpdate = false;
+    if (t_layerRegions && t_layerRegionCount && !targetNeedsFullFrame) {
+        const double pxScaleX = width / logicalWidth;
+        const double pxScaleY = height / logicalHeight;
+        for (size_t i = 0; i < t_layerRegionCount; ++i) {
+            const uint32_t rx = t_layerRegions[i * 4 + 0];
+            const uint32_t ry = t_layerRegions[i * 4 + 1];
+            const uint32_t rw = t_layerRegions[i * 4 + 2];
+            const uint32_t rh = t_layerRegions[i * 4 + 3];
+            const CGRect logical {{rx / pxScaleX, ry / pxScaleY}, {rw / pxScaleX, rh / pxScaleY}};
+            MsgVoid(renderer, "addUpdateRect:", logical);
+        }
+        usingPartialUpdate = true;
+    } else if (!targetNeedsFullFrame && partialUpdateEnabled && !naturalEmpty) {
+        const double updArea = naturalUpd.size.width * naturalUpd.size.height;
+        const double fullArea = logicalWidth * logicalHeight;
+        // On TBDR GPUs (Maleoon 920C), full-frame DontCare->Clear avoids DRAM tile load
+        // and beats partial Load when >=70% of the screen is dirty.
+        if (updArea >= fullArea * 0.70) {
+            MsgVoid(renderer, "addUpdateRect:", CGRect{{0.0, 0.0}, {logicalWidth, logicalHeight}});
+        } else {
+            usingPartialUpdate = true;
+        }
+    } else {
+        MsgVoid(renderer, "addUpdateRect:", CGRect{{0.0, 0.0}, {logicalWidth, logicalHeight}});
+    }
+
+    if (diagIdx == 0 || diagIdx == 1 || diagIdx == 10) {
+        const CGRect upd = Msg<CGRect>(renderer, "updateBounds");
+        const CGRect rb = Msg<CGRect>(rootLayer, "bounds");
+        void *subs = Msg<void *>(rootLayer, "sublayers");
+        const uint64_t subCnt = subs ? Msg<uint64_t>(subs, "count") : 0;
+        void *rlCtx = Msg<void *>(rootLayer, "context");
+        void *renLayer = Msg<void *>(renderer, "layer");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "[DIAG#%{public}u] t=%{public}.3f upd=(%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f) partial=%{public}d rootBounds=(%{public}.1fx%{public}.1f) subs=%{public}llu ctx=%{public}p renLayer=%{public}p match=%{public}d",
+            diagIdx, frameTime, upd.origin.x, upd.origin.y, upd.size.width, upd.size.height,
+            int(usingPartialUpdate), rb.size.width, rb.size.height, (unsigned long long)subCnt,
+            rlCtx, renLayer, int(renLayer == rootLayer));
+    }
+    struct PartialTargetGuard {
+        void *prev;
+        explicit PartialTargetGuard(void *t) : prev(t_activePartialTarget) { t_activePartialTarget = t; }
+        ~PartialTargetGuard() { t_activePartialTarget = prev; }
+    } partialGuard {usingPartialUpdate ? target.texture : nullptr};
+    MsgVoid(renderer, "render");
+    MsgVoid(renderer, "endFrame");
+
+    if (t_swapchainPresentFn != nullptr) {
+        bool presented = false;
+        {
+            ScopedGuestWaitRelease wait;
+            presented = t_swapchainPresentFn(
+                HandleOf(r.defaultDevice), HandleOf(target.queue),
+                HandleOf(target.texture), width, height);
+        }
+        DrainReadyCommandBuffers();
+        if (!presented) {
+            // CARenderer already rendered into `target.texture`; synchronize `target.queue`
+            // so callers can fall back directly to `hm_ca_renderer_readback_texture` (code 2)
+            // instead of discarding the Metal frame for software `renderInContext:`.
+            if (uint64_t fence = hm_metal_objc_queue_command_buffer(HandleOf(target.queue))) {
+                ScopedGuestWaitRelease wait;
+                if (hm_metal_objc_command_buffer_commit(fence) == 0) {
+                    const int32_t waitRc = hm_metal_objc_command_buffer_wait(fence, 60000);
+                    if (waitRc != 0) {
+                        static std::atomic<uint32_t> s_syncWaitFails {0};
+                        const uint32_t n = s_syncWaitFails.fetch_add(1, std::memory_order_relaxed);
+                        if (n < 8 || (n % 120) == 0) {
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                                "CARenderer fallback sync fence wait failed rc=%{public}d err=%{public}s",
+                                waitRc, LastRustError().c_str());
+                        }
+                    }
+                }
+                hm_metal_objc_command_buffer_release(fence);
+            }
+            target.frames.fetch_add(1, std::memory_order_relaxed);
+            target.poisoned.store(false, std::memory_order_release);
+            static std::atomic<uint32_t> s_presentFailLogs {0};
+            const uint32_t n = s_presentFailLogs.fetch_add(1, std::memory_order_relaxed);
+            if (err && errLen) {
+                const std::string message = "vulkan swapchain present failed";
+                const size_t count = std::min(message.size(), errLen - 1);
+                std::memcpy(err, message.data(), count);
+                err[count] = '\0';
+            }
+            if (n < 8 || (n % 120) == 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                    "CARenderer swapchain present failed (%{public}ux%{public}u); falling back to readback (rc=2)",
+                    width, height);
+            }
+            return 2;
+        }
+    } else {
+        constexpr int32_t kMTLCommandBufferStatusCompleted = 4;
+        uint64_t fence = hm_metal_objc_queue_command_buffer(HandleOf(target.queue));
+        if (!fence) {
+            return failClean("could not create layer completion fence");
+        }
+        target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
+        struct FenceReleaseGuard {
+            uint64_t &handle;
+            hm::graphics::LayerRenderTarget &t;
+            ~FenceReleaseGuard() {
+                if (handle) {
+                    hm_metal_objc_command_buffer_release(handle);
+                    handle = 0;
+                    t.fencesReleased.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        } fenceGuard {fence, target};
+
+        int32_t commitRc = 0;
+        int32_t waitRc = 0;
+        int32_t statusRc = 0;
+        {
+            ScopedGuestWaitRelease wait;
+            commitRc = hm_metal_objc_command_buffer_commit(fence);
+            if (commitRc == 0) {
+                waitRc = hm_metal_objc_command_buffer_wait(fence, 60000);
+                statusRc = hm_metal_objc_command_buffer_status(fence);
+            }
+        }
+        if (commitRc != 0 || waitRc != 0 || statusRc != kMTLCommandBufferStatusCompleted) {
+            return failClean("layer fence commit/wait failed: " + LastRustError());
+        }
+        DrainReadyCommandBuffers();
+
+        if (output) {
+            HmMetalRegion reg {0, 0, 0, width, height, 1};
+            const int32_t rbRc = hm_metal_objc_texture_get_bytes(
+                HandleOf(target.texture), output, outputSize,
+                static_cast<uint64_t>(width) * 4ULL,
+                static_cast<uint64_t>(width) * 4ULL * height, &reg, 0, 0);
+            if (rbRc != 0) {
+                return failClean("layer texture readback failed: " + LastRustError());
+            }
+        }
+    }
+
+    target.frames.fetch_add(1, std::memory_order_relaxed);
+    target.poisoned.store(false, std::memory_order_release);
+    return 0;
 }
-int hm_ca_renderer_render_layer_region(void *, void *, uint32_t, uint32_t, double, double,
-    uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, size_t, char *err, size_t errLen) {
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+
+int hm_ca_renderer_render_layer_region(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
+    double logicalWidth, double logicalHeight, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh,
+    uint8_t *output, size_t outputSize, char *err, size_t errLen) {
+    const uint32_t rect[4] = {rx, ry, rw, rh};
+    t_layerRegions = (rw && rh) ? rect : nullptr;
+    t_layerRegionCount = (rw && rh) ? 1 : 0;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, output, outputSize, err, errLen);
+    t_layerRegions = nullptr;
+    t_layerRegionCount = 0;
+    return result;
 }
-int hm_ca_renderer_render_layer_deferred(void *, void *, uint32_t, uint32_t, double, double,
-    void **outTex, char *err, size_t errLen) {
+
+int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
+    double logicalWidth, double logicalHeight, void **outTex, char *err, size_t errLen) {
     if (outTex) *outTex = nullptr;
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, nullptr, 0, err, errLen);
+    if (result == 0 && outTex && R().layerTarget.texture) {
+        *outTex = Msg<void *>(R().layerTarget.texture, "retain");
+    }
+    return result;
 }
-int hm_ca_renderer_render_layer_to_swapchain(void *, void *, uint32_t, uint32_t, double, double,
-    HmVkSwapchainPresentFn, char *err, size_t errLen) {
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+
+int hm_ca_renderer_render_layer_to_swapchain_regions(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    const uint32_t *regions, size_t regionCount, HmVkSwapchainPresentFn presentFn,
+    char *err, size_t errLen) {
+    t_layerRegions = (regions && regionCount) ? regions : nullptr;
+    t_layerRegionCount = (regions && regionCount) ? regionCount : 0;
+    t_swapchainPresentFn = presentFn ? presentFn : &hm_harmony_surface_present_vk_texture;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, nullptr, 0, err, errLen);
+    t_swapchainPresentFn = nullptr;
+    t_layerRegions = nullptr;
+    t_layerRegionCount = 0;
+    return result;
 }
-int hm_ca_renderer_render_layer_to_swapchain_regions(void *, void *, uint32_t, uint32_t, double, double,
-    const uint32_t *, size_t, HmVkSwapchainPresentFn, char *err, size_t errLen) {
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+
+int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    HmVkSwapchainPresentFn presentFn, char *err, size_t errLen) {
+    return hm_ca_renderer_render_layer_to_swapchain_regions(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, nullptr, 0, presentFn, err, errLen);
 }
+
 uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize) {
     const uint64_t dev = hm_metal_objc_get_shared_device();
     if (!dev) return 0;
@@ -3757,23 +6193,114 @@ uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize) {
     hm_metal_objc_device_release(dev);
     return buf;
 }
-int hm_ca_renderer_render_layer_to_buffer(void *, void *, uint32_t, uint32_t, double, double,
-    uint64_t, char *err, size_t errLen) {
-    if (err && errLen) std::snprintf(err, errLen, "single-app-car-stub");
-    return -1;
+
+int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
+    double logicalWidth, double logicalHeight, uint64_t dstBuffer, char *err, size_t errLen) {
+    if (!dstBuffer) {
+        if (err && errLen) std::snprintf(err, errLen, "invalid readback buffer");
+        return 1;
+    }
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, nullptr, 0, err, errLen);
+    if (result != 0) return result;
+    auto &target = R().layerTarget;
+    if (!target.queue || !target.texture) return 1;
+    const uint64_t copyCmd = hm_metal_objc_queue_command_buffer(HandleOf(target.queue));
+    if (!copyCmd) return 1;
+    const uint64_t bpr = static_cast<uint64_t>(width) * 4ULL;
+    const uint64_t bpi = bpr * height;
+    int32_t rc = hm_metal_objc_texture_copy_to_buffer_on_command_buffer(
+        HandleOf(target.texture), dstBuffer, copyCmd, bpr, bpi);
+    if (rc == 0) {
+        ScopedGuestWaitRelease wait;
+        rc = hm_metal_objc_command_buffer_commit(copyCmd);
+        if (rc == 0) rc = hm_metal_objc_command_buffer_wait(copyCmd, 60000);
+    }
+    hm_metal_objc_command_buffer_release(copyCmd);
+    return rc == 0 ? 0 : 1;
 }
-bool hm_ca_renderer_present_current_target_to_swapchain(uint32_t, uint32_t, HmVkSwapchainPresentFn) {
-    return false;
+
+void hm_ca_renderer_abort_current_frame() {
+    t_swapchainPresentFn = nullptr;
+    t_layerRegions = nullptr;
+    t_layerRegionCount = 0;
+    t_activePartialTarget = nullptr;
+    auto &r = R();
+    auto &target = r.layerTarget;
+    const bool wasBusy = target.busy.exchange(false, std::memory_order_release);
+    const bool wasPoisoned = target.poisoned.exchange(false, std::memory_order_release);
+    const bool hadRenderer = (target.renderer != nullptr);
+    const uint32_t w = target.width;
+    const uint32_t h = target.height;
+    const uint64_t frames = target.frames.load(std::memory_order_relaxed);
+    target.renderer = nullptr;
+    target.root = nullptr;
+    static std::atomic<uint32_t> s_abortLogs {0};
+    const uint32_t n = s_abortLogs.fetch_add(1, std::memory_order_relaxed);
+    if (n < 16 || (n % 120) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "hm_ca_renderer_abort_current_frame pid=%{public}u hadRenderer=%{public}d busy=%{public}d poisoned=%{public}d target=%{public}ux%{public}u frames=%{public}llu",
+            CurrentPid(), int(hadRenderer), int(wasBusy), int(wasPoisoned), w, h,
+            static_cast<unsigned long long>(frames));
+    }
 }
+
+bool hm_ca_renderer_present_current_target_to_swapchain(uint32_t width, uint32_t height,
+    HmVkSwapchainPresentFn presentFn) {
+    if (!presentFn || !width || !height) return false;
+    auto &r = R();
+    auto &target = r.layerTarget;
+    if (!r.defaultDevice || !target.queue || !target.texture ||
+            target.width != width || target.height != height) {
+        return false;
+    }
+    const uint64_t devH = HandleOf(r.defaultDevice);
+    const uint64_t queueH = HandleOf(target.queue);
+    const uint64_t texH = HandleOf(target.texture);
+    if (!devH || !queueH || !texH) return false;
+    ScopedGuestWaitRelease wait;
+    return presentFn(devH, queueH, texH, width, height);
+}
+
 int hm_ca_renderer_readback_texture(void *tex, uint8_t *out, size_t outLen, uint32_t w, uint32_t h) {
-    if (!tex || !out) return -1;
+    if (!out || !w || !h) return -1;
+    void *src = tex ? tex : R().layerTarget.texture;
+    if (!src) return -1;
+    uint64_t th = HandleOf(src);
+    if (!th && tex) th = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex));
+    if (!th) return -1;
     HmMetalRegion reg {0, 0, 0, w, h, 1};
-    return hm_metal_objc_texture_get_bytes(HandleOf(tex), out, outLen, w * 4ULL, w * 4ULL * h, &reg, 0, 0);
+    const int rc = hm_metal_objc_texture_get_bytes(th, out, outLen, w * 4ULL, w * 4ULL * h, &reg, 0, 0);
+    if (rc != 0) {
+        static std::atomic<uint32_t> s_rbLogs {0};
+        const uint32_t n = s_rbLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "hm_ca_renderer_readback_texture failed rc=%{public}d %{public}ux%{public}u outLen=%{public}zu err=%{public}s",
+                rc, w, h, outLen, LastRustError().c_str());
+        }
+    }
+    return rc;
 }
 int hm_ca_renderer_readback_texture_strided(void *tex, uint8_t *out, size_t outLen, uint32_t w, uint32_t h, uint32_t stride) {
-    if (!tex || !out) return -1;
+    if (!out || !w || !h || !stride) return -1;
+    void *src = tex ? tex : R().layerTarget.texture;
+    if (!src) return -1;
+    uint64_t th = HandleOf(src);
+    if (!th && tex) th = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tex));
+    if (!th) return -1;
     HmMetalRegion reg {0, 0, 0, w, h, 1};
-    return hm_metal_objc_texture_get_bytes(HandleOf(tex), out, outLen, stride, uint64_t(stride) * h, &reg, 0, 0);
+    const int rc = hm_metal_objc_texture_get_bytes(th, out, outLen, stride, uint64_t(stride) * h, &reg, 0, 0);
+    if (rc != 0) {
+        static std::atomic<uint32_t> s_rbStridedLogs {0};
+        const uint32_t n = s_rbStridedLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 16 || (n % 120) == 0) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                "hm_ca_renderer_readback_texture_strided failed rc=%{public}d %{public}ux%{public}u stride=%{public}u outLen=%{public}zu err=%{public}s",
+                rc, w, h, stride, outLen, LastRustError().c_str());
+        }
+    }
+    return rc;
 }
 void hm_ca_renderer_release_texture(void *tex) {
     if (tex) MsgVoid(tex, "release");

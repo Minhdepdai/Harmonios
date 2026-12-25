@@ -47,6 +47,7 @@ HostLocationSnapshot SnapshotHostLocation()
 
 struct LocationState {
     bool installed = false;
+    uint64_t generation = 0;
     GuestSceneCalls calls {};
     double latitude = 39.9042;
     double longitude = 116.4074;
@@ -55,12 +56,15 @@ struct LocationState {
     void *cachedLocation = nullptr;
     void *cachedGeoMapItem = nullptr;
     void *clsHMGeoTicket = nullptr;
+    std::mutex cacheMutex;
     std::mutex queueMutex;
     std::unordered_map<void *, void *> managerQueues;
+    std::unordered_map<void *, void *> managerDelegates;
 
     void *origInitBundleId = nullptr;
     void *origInitBundlePath = nullptr;
     void *origSetDelegate = nullptr;
+    void *origDealloc = nullptr;
     void *origReverseGeocode = nullptr;
     void *origReverseGeocodeLocale = nullptr;
     void *origTicketRevGeo = nullptr;
@@ -71,7 +75,7 @@ struct LocationState {
     void *origDefaultCities = nullptr;
     const char *(*selGetName)(void *) = nullptr;
     void *(*guestDlsym)(void *, const char *) = nullptr;
-    uint32_t authLogCount = 0;
+    std::atomic<uint32_t> authLogCount {0};
 
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
     void (*dispatchAfterF)(uint64_t, void *, void *, void (*)(void *)) = nullptr;
@@ -79,6 +83,7 @@ struct LocationState {
 };
 
 PerGuestState<LocationState> gLocState;
+std::atomic<uint64_t> gLocGeneration {1};
 std::once_flag gInitOnce;
 using IsLocatingEnabledFn = int32_t (*)(bool *enabled);
 IsLocatingEnabledFn gIsLocatingEnabled = nullptr;
@@ -106,6 +111,7 @@ void *ResolveGuestLocSym(LocationState &st, const char *name)
 
 void EnsureDispatchSyms(LocationState &st)
 {
+    std::lock_guard<std::mutex> lock(st.cacheMutex);
     if (st.dispatchAfterF) return;
     if (void *s = ResolveGuestLocSym(st, "dispatch_time")) {
         const auto raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(s));
@@ -120,6 +126,7 @@ void EnsureDispatchSyms(LocationState &st)
 
 void *GetOrCreateGuestLocation(LocationState &st)
 {
+    std::lock_guard<std::mutex> lock(st.cacheMutex);
     const uint64_t curSeq = gHostLocSeq.load(std::memory_order_acquire);
     if (st.cachedLocation && st.cachedLocSeq == curSeq) return st.cachedLocation;
     const HostLocationSnapshot snap = SnapshotHostLocation();
@@ -218,8 +225,11 @@ void *CreateHostPlacemark(LocationState &st, void *location)
 
 void *GetOrCreateHostGeoMapItem(LocationState &st)
 {
-    const uint64_t curSeq = gHostLocSeq.load(std::memory_order_acquire);
-    if (st.cachedGeoMapItem && st.cachedGeoSeq == curSeq) return st.cachedGeoMapItem;
+    {
+        std::lock_guard<std::mutex> lock(st.cacheMutex);
+        const uint64_t curSeq = gHostLocSeq.load(std::memory_order_acquire);
+        if (st.cachedGeoMapItem && st.cachedGeoSeq == curSeq) return st.cachedGeoMapItem;
+    }
     const HostLocationSnapshot snap = SnapshotHostLocation();
     void *pm = CreateHostPlacemark(st, nullptr);
     void *item = pm ? st.calls.callObject(pm, "_geoMapItem") : nullptr;
@@ -241,11 +251,16 @@ void *GetOrCreateHostGeoMapItem(LocationState &st)
     }
     if (item) {
         st.calls.callObject(item, "retain");
-        if (st.cachedGeoMapItem) {
-            st.calls.callObject(st.cachedGeoMapItem, "release");
+        void *oldItem = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(st.cacheMutex);
+            oldItem = st.cachedGeoMapItem;
+            st.cachedGeoMapItem = item;
+            st.cachedGeoSeq = snap.seq;
         }
-        st.cachedGeoMapItem = item;
-        st.cachedGeoSeq = snap.seq;
+        if (oldItem) {
+            st.calls.callObject(oldItem, "release");
+        }
         void *wdName = st.calls.callObject(item, "weatherDisplayName");
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
             "GeoServices: created GEOMapItem=%{public}p weatherDisplayName='%{public}s'",
@@ -257,10 +272,20 @@ void *GetOrCreateHostGeoMapItem(LocationState &st)
     return item;
 }
 
+void *ResolveManagerDelegate(LocationState &st, void *manager, void *explicitDelegate)
+{
+    if (explicitDelegate) return explicitDelegate;
+    if (!manager) return nullptr;
+    if (void *d = st.calls.callObject(manager, "delegate")) return d;
+    std::lock_guard<std::mutex> lock(st.queueMutex);
+    auto it = st.managerDelegates.find(manager);
+    return (it != st.managerDelegates.end()) ? it->second : nullptr;
+}
+
 void NotifyDelegateAuth(LocationState &st, void *manager, void *explicitDelegate = nullptr)
 {
     if (!manager) return;
-    void *delegate = explicitDelegate ? explicitDelegate : st.calls.callObject(manager, "delegate");
+    void *delegate = ResolveManagerDelegate(st, manager, explicitDelegate);
     if (!delegate) return;
     if (void *impDidChange = st.calls.lookup(delegate, "locationManagerDidChangeAuthorization:")) {
         SyncCurrentGuestX18();
@@ -278,7 +303,7 @@ void NotifyDelegateAuth(LocationState &st, void *manager, void *explicitDelegate
 void DeliverLocationUpdate(LocationState &st, void *manager, void *explicitDelegate = nullptr)
 {
     if (!manager) return;
-    void *delegate = explicitDelegate ? explicitDelegate : st.calls.callObject(manager, "delegate");
+    void *delegate = ResolveManagerDelegate(st, manager, explicitDelegate);
     if (!delegate) return;
     void *loc = GetOrCreateGuestLocation(st);
     if (!loc) return;
@@ -304,6 +329,7 @@ void DeliverLocationUpdate(LocationState &st, void *manager, void *explicitDeleg
 struct DeferredLocCtx {
     void *manager;
     void *delegate;
+    uint64_t generation;
     bool deliverLoc;
 };
 
@@ -314,20 +340,23 @@ void DeferredDeliverCallback(void *rawCtx)
     if (!ctx) return;
     void *manager = ctx->manager;
     void *delegate = ctx->delegate;
-    bool deliverLoc = ctx->deliverLoc;
+    const uint64_t gen = ctx->generation;
+    const bool deliverLoc = ctx->deliverLoc;
     delete ctx;
 
     auto &st = gLocState.current();
+    if (!st.installed || st.generation != gen) return;
     NotifyDelegateAuth(st, manager, delegate);
     if (deliverLoc) {
         DeliverLocationUpdate(st, manager, delegate);
     }
+    if (delegate) st.calls.callObject(delegate, "release");
     if (manager) st.calls.callObject(manager, "release");
 }
 
 void ScheduleDelivery(LocationState &st, void *manager, void *delegate, void *queue, bool deliverLoc, int64_t delayNs)
 {
-    if (!manager) return;
+    if (!manager || !st.installed) return;
     EnsureDispatchSyms(st);
     void *targetQ = queue;
     if (!targetQ) {
@@ -336,9 +365,14 @@ void ScheduleDelivery(LocationState &st, void *manager, void *delegate, void *qu
         if (it != st.managerQueues.end()) targetQ = it->second;
     }
     if (!targetQ) targetQ = st.mainQueue;
-    if (!st.dispatchAfterF || !st.dispatchTime || !targetQ) return;
+    if (!st.dispatchAfterF || !st.dispatchTime || !targetQ) {
+        NotifyDelegateAuth(st, manager, delegate);
+        if (deliverLoc) DeliverLocationUpdate(st, manager, delegate);
+        return;
+    }
     st.calls.callObject(manager, "retain");
-    auto *ctx = new DeferredLocCtx {manager, delegate, deliverLoc};
+    if (delegate) st.calls.callObject(delegate, "retain");
+    auto *ctx = new DeferredLocCtx {manager, delegate, st.generation, deliverLoc};
     SyncCurrentGuestX18();
     const uint64_t when = st.dispatchTime(0ULL, delayNs);
     st.dispatchAfterF(when, targetQ, ctx, DeferredDeliverCallback);
@@ -354,8 +388,7 @@ int32_t HookLocationAuthStatus(void *self, void *sel)
 {
     GuestX18Guard guard;
     auto &st = gLocState.current();
-    if (st.authLogCount < 8) {
-        ++st.authLogCount;
+    if (st.authLogCount.fetch_add(1, std::memory_order_relaxed) < 8) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
             "CoreLocation: authStatus query self=%{public}p -> 4", self);
     }
@@ -442,8 +475,35 @@ void HookSetDelegate(void *self, void *sel, void *delegate)
     GuestX18Guard guard;
     auto &st = gLocState.current();
     if (st.origSetDelegate) {
+        SyncCurrentGuestX18();
         using Fn = void (*)(void *, void *, void *);
         reinterpret_cast<Fn>(st.origSetDelegate)(self, sel, delegate);
+    }
+    if (self) {
+        std::lock_guard<std::mutex> lock(st.queueMutex);
+        if (delegate) st.managerDelegates[self] = delegate;
+        else st.managerDelegates.erase(self);
+    }
+    if (self && delegate) {
+        ScheduleDelivery(st, self, nullptr, nullptr, false, 20LL * 1000LL * 1000LL);
+    }
+}
+
+void HookLocationManagerDealloc(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    if (self) {
+        std::lock_guard<std::mutex> lock(st.queueMutex);
+        st.managerQueues.erase(self);
+        st.managerDelegates.erase(self);
+    }
+    if (st.origDealloc) {
+        SyncCurrentGuestX18();
+        using Fn = void (*)(void *, void *);
+        reinterpret_cast<Fn>(st.origDealloc)(self, sel);
+    } else {
+        CallNSObjectDealloc(self);
     }
 }
 
@@ -452,6 +512,12 @@ void HookRequestAuthorization(void *self, void *)
     GuestX18Guard guard;
     auto &st = gLocState.current();
     ScheduleDelivery(st, self, nullptr, nullptr, false, 30LL * 1000LL * 1000LL);
+}
+
+void HookRequestTempFullAccuracy(void *, void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (completion) InvokeBlockVoidPtr(completion, nullptr);
 }
 
 void HookStartUpdatingLocation(void *self, void *)
@@ -717,7 +783,12 @@ bool InstallLocationKit(GuestSceneCalls &calls)
     void *cls = calls.getClass("CLLocationManager");
     if (!cls) return false;
     st.calls = calls;
+    st.generation = gLocGeneration.fetch_add(1, std::memory_order_relaxed);
     SwizzleClassMethod(calls, cls, "locationServicesEnabled", reinterpret_cast<void *>(HookLocationServicesEnabled));
+    SwizzleClassMethod(calls, cls, "headingAvailable", reinterpret_cast<void *>(HookReturnFalse));
+    SwizzleClassMethod(calls, cls, "significantLocationChangeMonitoringAvailable", reinterpret_cast<void *>(HookLocationServicesEnabled));
+    SwizzleClassMethod(calls, cls, "isMonitoringAvailableForClass:", reinterpret_cast<void *>(HookReturnFalse));
+    SwizzleClassMethod(calls, cls, "isRangingAvailable", reinterpret_cast<void *>(HookReturnFalse));
     SwizzleClassMethod(calls, cls, "authorizationStatus", reinterpret_cast<void *>(HookLocationAuthStatus));
     SwizzleClassMethod(calls, cls, "authorizationStatusForBundle:", reinterpret_cast<void *>(HookLocationAuthStatusForBundle));
     SwizzleClassMethod(calls, cls, "authorizationStatusForBundleIdentifier:", reinterpret_cast<void *>(HookLocationAuthStatusForBundle));
@@ -733,11 +804,23 @@ bool InstallLocationKit(GuestSceneCalls &calls)
     st.origInitBundleId = SwizzleInstanceMethod(calls, cls, "initWithEffectiveBundleIdentifier:delegate:onQueue:", reinterpret_cast<void *>(HookInitWithEffectiveBundleId));
     st.origInitBundlePath = SwizzleInstanceMethod(calls, cls, "initWithEffectiveBundlePath:delegate:onQueue:", reinterpret_cast<void *>(HookInitWithEffectiveBundlePath));
     st.origSetDelegate = SwizzleInstanceMethod(calls, cls, "setDelegate:", reinterpret_cast<void *>(HookSetDelegate));
+    st.origDealloc = SwizzleInstanceMethod(calls, cls, "dealloc", reinterpret_cast<void *>(HookLocationManagerDealloc));
     SwizzleInstanceMethod(calls, cls, "requestWhenInUseAuthorization", reinterpret_cast<void *>(HookRequestAuthorization));
     SwizzleInstanceMethod(calls, cls, "requestAlwaysAuthorization", reinterpret_cast<void *>(HookRequestAuthorization));
+    SwizzleInstanceMethod(calls, cls, "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:", reinterpret_cast<void *>(HookNoopArg));
+    SwizzleInstanceMethod(calls, cls, "requestTemporaryFullAccuracyAuthorizationWithPurposeKey:completion:", reinterpret_cast<void *>(HookRequestTempFullAccuracy));
     SwizzleInstanceMethod(calls, cls, "startUpdatingLocation", reinterpret_cast<void *>(HookStartUpdatingLocation));
     SwizzleInstanceMethod(calls, cls, "requestLocation", reinterpret_cast<void *>(HookStartUpdatingLocation));
     SwizzleInstanceMethod(calls, cls, "stopUpdatingLocation", reinterpret_cast<void *>(HookNoopVoid));
+    SwizzleInstanceMethod(calls, cls, "startUpdatingHeading", reinterpret_cast<void *>(HookNoopVoid));
+    SwizzleInstanceMethod(calls, cls, "stopUpdatingHeading", reinterpret_cast<void *>(HookNoopVoid));
+    SwizzleInstanceMethod(calls, cls, "dismissHeadingCalibrationDisplay", reinterpret_cast<void *>(HookNoopVoid));
+    SwizzleInstanceMethod(calls, cls, "startMonitoringSignificantLocationChanges", reinterpret_cast<void *>(HookStartUpdatingLocation));
+    SwizzleInstanceMethod(calls, cls, "stopMonitoringSignificantLocationChanges", reinterpret_cast<void *>(HookNoopVoid));
+    SwizzleInstanceMethod(calls, cls, "startMonitoringForRegion:", reinterpret_cast<void *>(HookNoopArg));
+    SwizzleInstanceMethod(calls, cls, "stopMonitoringForRegion:", reinterpret_cast<void *>(HookNoopArg));
+    SwizzleInstanceMethod(calls, cls, "startRangingBeaconsInRegion:", reinterpret_cast<void *>(HookNoopArg));
+    SwizzleInstanceMethod(calls, cls, "stopRangingBeaconsInRegion:", reinterpret_cast<void *>(HookNoopArg));
 
     if (void *clsGeo = calls.getClass("CLGeocoder")) {
         st.origReverseGeocode = SwizzleInstanceMethod(calls, clsGeo, "reverseGeocodeLocation:completionHandler:", reinterpret_cast<void *>(HookReverseGeocode));

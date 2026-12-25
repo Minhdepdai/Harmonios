@@ -44,6 +44,10 @@ bool hm_rust_http_submit(
     size_t body_len,
     uint32_t timeout_ms,
     HmHttpCompleteCb on_complete);
+size_t hm_rust_http_take_final_url(
+    uint64_t request_id,
+    char *out_buf,
+    size_t out_cap);
 bool hm_urlsession_post_response(
     uint64_t handle,
     uint64_t requestId,
@@ -104,12 +108,14 @@ struct LiveUrlTask {
     bool resumed = false;
     bool cancelled = false;
     bool isDownload = false;
+    int redirectCount = 0;
 };
 
 struct PendingHttpResponse {
     uint64_t requestId = 0;
     int32_t statusCode = 0;
     std::string headersJson;
+    std::string finalUrl;
     std::vector<uint8_t> body;
     int32_t errorCode = 0;
     std::string errorMsg;
@@ -140,14 +146,33 @@ struct DispositionBlockBox {
 struct PendingDispositionDelivery {
     LiveUrlTask live;
     void *delegate = nullptr;
+    void *nsResp = nullptr;
     void *nsData = nullptr;
     size_t bodySize = 0;
+};
+
+struct RedirectBlockBox {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, void *);
+    GlobalDispositionBlockDesc *descriptor;
+    uint64_t pendingId;
+};
+
+struct PendingRedirectDelivery {
+    LiveUrlTask live;
+    PendingHttpResponse resp;
+    void *delegate = nullptr;
+    void *nsResp = nullptr;
+    void *nsData = nullptr;
 };
 
 void NoopDispositionInvoke(void *, int64_t) {}
 
 GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlock)};
 GlobalDispositionBlockDesc gAsyncDispositionBlockDesc {0, sizeof(DispositionBlockBox)};
+GlobalDispositionBlockDesc gAsyncRedirectBlockDesc {0, sizeof(RedirectBlockBox)};
 
 struct UrlSessionGuestState {
     bool installed = false;
@@ -169,6 +194,9 @@ struct UrlSessionGuestState {
     void *origDownloadTaskReqCb = nullptr;
     void *origDownloadTaskUrl = nullptr;
     void *origDownloadTaskUrlCb = nullptr;
+    void *origWkGetAllCookies = nullptr;
+    void *origWkSetCookie = nullptr;
+    void *origWkDeleteCookie = nullptr;
     void *blockCopyFn = nullptr;
     void *blockReleaseFn = nullptr;
     GlobalDispositionBlock dispositionBlock {
@@ -197,6 +225,9 @@ std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
 std::unordered_map<uint64_t, PendingDispositionDelivery> gAwaitingDisposition;
 std::deque<std::unique_ptr<DispositionBlockBox>> gDispositionBoxes;
 std::atomic<uint64_t> gNextDispositionId {1};
+std::unordered_map<uint64_t, PendingRedirectDelivery> gAwaitingRedirect;
+std::deque<std::unique_ptr<RedirectBlockBox>> gRedirectBoxes;
+std::atomic<uint64_t> gNextRedirectId {1};
 std::unordered_map<uint64_t, WeatherKitRequestMeta> gWeatherKitReqs;
 std::deque<PendingHttpResponse> gPendingResps;
 std::atomic<uint32_t> gPendingRespCount {0};
@@ -255,6 +286,37 @@ std::string EscapeJson(const std::string &in)
     return out;
 }
 
+bool EqualsIgnoreCaseAscii(const std::string &a, const char *lowerB)
+{
+    const size_t n = std::strlen(lowerB);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = a[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != lowerB[i]) return false;
+    }
+    return true;
+}
+
+void SetHeaderCaseInsensitive(
+    std::unordered_map<std::string, std::string> &hdrMap,
+    const std::string &key,
+    const std::string &val)
+{
+    std::string lowerKey = key;
+    for (char &c : lowerKey) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    for (auto it = hdrMap.begin(); it != hdrMap.end(); ) {
+        if (EqualsIgnoreCaseAscii(it->first, lowerKey.c_str())) {
+            it = hdrMap.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    hdrMap[key] = val;
+}
+
 void CollectHeadersFromDict(
     GuestSceneCalls &calls,
     void *dict,
@@ -274,8 +336,128 @@ void CollectHeadersFromDict(
         if (!vObj) continue;
         const std::string k = GuestStringToUtf8(calls, kObj);
         const std::string v = GuestStringToUtf8(calls, vObj);
-        if (!k.empty()) out[k] = v;
+        if (!k.empty()) SetHeaderCaseInsensitive(out, k, v);
     }
+}
+
+bool HasHeaderCaseInsensitive(const std::unordered_map<std::string, std::string> &hdrMap, const char *lowerName)
+{
+    const size_t n = std::strlen(lowerName);
+    for (const auto &kv : hdrMap) {
+        if (kv.first.size() != n) continue;
+        bool match = true;
+        for (size_t i = 0; i < n; ++i) {
+            char c = kv.first[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lowerName[i]) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+std::string ExtractHeaderCaseInsensitive(GuestSceneCalls &calls, void *dict, const char *lowerName)
+{
+    if (!dict || !lowerName) return {};
+    void *keys = calls.callObject(dict, "allKeys");
+    if (!keys) return {};
+    const uint64_t count = calls.callCount(keys, "count");
+    void *atIdxImp = calls.lookup(keys, "objectAtIndex:");
+    if (!atIdxImp) return {};
+    using AtIdxFn = void *(*)(void *, void *, uint64_t);
+    const size_t n = std::strlen(lowerName);
+    for (uint64_t i = 0; i < count && i < 128; ++i) {
+        void *kObj = reinterpret_cast<AtIdxFn>(atIdxImp)(keys, calls.selector("objectAtIndex:"), i);
+        if (!kObj) continue;
+        std::string ks = GuestStringToUtf8(calls, kObj);
+        if (ks.size() != n) continue;
+        bool match = true;
+        for (size_t j = 0; j < n; ++j) {
+            char c = ks[j];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lowerName[j]) { match = false; break; }
+        }
+        if (match) {
+            void *vObj = calls.callObjects(dict, "objectForKey:", kObj);
+            return vObj ? GuestStringToUtf8(calls, vObj) : std::string();
+        }
+    }
+    return {};
+}
+
+bool ShouldHandleCookiesForRequest(GuestSceneCalls &calls, void *sessionObj, void *reqObj)
+{
+    if (reqObj && calls.lookup(reqObj, "HTTPShouldHandleCookies")) {
+        if ((calls.callCount(reqObj, "HTTPShouldHandleCookies") & 0xff) == 0) {
+            return false;
+        }
+    }
+    if (sessionObj) {
+        void *cfg = calls.callObject(sessionObj, "configuration");
+        if (cfg) {
+            if (calls.lookup(cfg, "HTTPShouldSetCookies") &&
+                (calls.callCount(cfg, "HTTPShouldSetCookies") & 0xff) == 0) {
+                return false;
+            }
+            if (calls.lookup(cfg, "HTTPCookieAcceptPolicy") &&
+                calls.callCount(cfg, "HTTPCookieAcceptPolicy") == 1 /* NSHTTPCookieAcceptPolicyNever */) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void *ResolveCookieStorage(GuestSceneCalls &calls, void *sessionObj)
+{
+    if (sessionObj) {
+        void *cfg = calls.callObject(sessionObj, "configuration");
+        if (cfg && calls.lookup(cfg, "HTTPCookieStorage")) {
+            if (void *s = calls.callObject(cfg, "HTTPCookieStorage")) return s;
+        }
+    }
+    void *storageCls = calls.getClass("NSHTTPCookieStorage");
+    return storageCls ? calls.callObject(storageCls, "sharedHTTPCookieStorage") : nullptr;
+}
+
+void InjectStoredCookiesIntoHeaders(
+    GuestSceneCalls &calls,
+    void *sessionObj,
+    void *reqObj,
+    void *urlObj,
+    std::unordered_map<std::string, std::string> &hdrMap)
+{
+    if (!urlObj || !ShouldHandleCookiesForRequest(calls, sessionObj, reqObj)) return;
+    if (HasHeaderCaseInsensitive(hdrMap, "cookie")) return;
+    void *storage = ResolveCookieStorage(calls, sessionObj);
+    if (!storage || !calls.lookup(storage, "cookiesForURL:")) return;
+    void *cookies = calls.callObjects(storage, "cookiesForURL:", urlObj);
+    if (!cookies || calls.callCount(cookies, "count") == 0) return;
+    void *cookieCls = calls.getClass("NSHTTPCookie");
+    if (!cookieCls || !calls.lookup(cookieCls, "requestHeaderFieldsWithCookies:")) return;
+    void *cookieHdrs = calls.callObjects(cookieCls, "requestHeaderFieldsWithCookies:", cookies);
+    CollectHeadersFromDict(calls, cookieHdrs, hdrMap);
+}
+
+void SyncResponseCookiesToStorage(
+    GuestSceneCalls &calls,
+    void *sessionObj,
+    void *reqObj,
+    void *urlObj,
+    void *nsResp)
+{
+    if (!urlObj || !nsResp || !ShouldHandleCookiesForRequest(calls, sessionObj, reqObj)) return;
+    void *allHdrs = calls.callObject(nsResp, "allHeaderFields");
+    if (!allHdrs) return;
+    void *cookieCls = calls.getClass("NSHTTPCookie");
+    if (!cookieCls || !calls.lookup(cookieCls, "cookiesWithResponseHeaderFields:forURL:")) return;
+    void *cookies = calls.callObjects(cookieCls, "cookiesWithResponseHeaderFields:forURL:", allHdrs, urlObj);
+    if (!cookies || calls.callCount(cookies, "count") == 0) return;
+    void *storage = ResolveCookieStorage(calls, sessionObj);
+    if (!storage || !calls.lookup(storage, "setCookies:forURL:mainDocumentURL:")) return;
+    void *mainDocUrl = (reqObj && calls.lookup(reqObj, "mainDocumentURL"))
+        ? calls.callObject(reqObj, "mainDocumentURL") : nullptr;
+    calls.callObjects(storage, "setCookies:forURL:mainDocumentURL:", cookies, urlObj, mainDocUrl ? mainDocUrl : urlObj);
 }
 
 void ExtractBytesFromNSData(GuestSceneCalls &calls, void *dataObj, std::vector<uint8_t> &out)
@@ -577,86 +759,14 @@ void RegisterLiveTask(
     gLiveTasks[live.requestId] = live;
 }
 
-void HookTaskResume(void *self, void *cmd)
+void SubmitHttpRequestForTask(
+    GuestSceneCalls &calls,
+    uint64_t reqId,
+    uint64_t handle,
+    void *sessionObj,
+    void *reqObj,
+    void *uploadDataObj)
 {
-    GuestX18Guard guard;
-    GuestSceneCalls calls;
-    uint64_t reqId = 0;
-    void *sessionObj = nullptr;
-    void *reqObj = nullptr;
-    void *uploadDataObj = nullptr;
-    uint64_t handle = 0;
-    bool intercepted = false;
-    {
-        std::lock_guard<std::mutex> lock(gHttpMutex);
-        auto it = gReqIdByTaskPtr.find(self);
-        if (it != gReqIdByTaskPtr.end()) {
-            auto tit = gLiveTasks.find(it->second);
-            if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
-                tit->second.resumed = true;
-                tit->second.state = 0;
-                gTaskStateByPtr[self] = 0; // Running
-                reqId = tit->second.requestId;
-                handle = tit->second.handle;
-                sessionObj = tit->second.session;
-                reqObj = tit->second.request;
-                uploadDataObj = tit->second.uploadData;
-                intercepted = true;
-            } else if (tit != gLiveTasks.end()) {
-                return; // already resumed or cancelled
-            }
-        }
-    }
-    if (!intercepted) {
-        // Fallback for tasks created via concrete CFNetwork factories
-        // (__NSURLSessionLocal, Swift URLSession async data(for:), etc.) that bypassed
-        // the NSURLSession base-class factory swizzles.
-        void *req = calls.lookup(self, "currentRequest") ? calls.callObject(self, "currentRequest") : nullptr;
-        if (!req && calls.lookup(self, "originalRequest")) req = calls.callObject(self, "originalRequest");
-        void *urlObj = req ? calls.callObject(req, "URL") : nullptr;
-        void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
-        const std::string fallbackUrl = GuestStringToUtf8(calls, absObj);
-        if (fallbackUrl.rfind("http://", 0) == 0 || fallbackUrl.rfind("https://", 0) == 0) {
-            void *sess = calls.lookup(self, "session") ? calls.callObject(self, "session") : nullptr;
-            if (!sess && calls.lookup(self, "_session")) sess = calls.callObject(self, "_session");
-            const char *tcls = calls.getClassName(calls.getObjectClass(self));
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
-                "NSURLSession fallback resume intercept cls=%{public}s sess=%{public}p url=%{public}s",
-                tcls ? tcls : "?", sess, fallbackUrl.c_str());
-            RegisterLiveTask(calls, sess, self, req, nullptr, nullptr,
-                tcls && std::strstr(tcls, "Download") != nullptr);
-            std::lock_guard<std::mutex> lock(gHttpMutex);
-            auto it = gReqIdByTaskPtr.find(self);
-            if (it != gReqIdByTaskPtr.end()) {
-                auto tit = gLiveTasks.find(it->second);
-                if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
-                    tit->second.resumed = true;
-                    tit->second.state = 0;
-                    gTaskStateByPtr[self] = 0;
-                    reqId = tit->second.requestId;
-                    handle = tit->second.handle;
-                    sessionObj = tit->second.session;
-                    reqObj = tit->second.request;
-                    uploadDataObj = tit->second.uploadData;
-                    intercepted = true;
-                }
-            }
-        }
-    }
-    if (!intercepted) {
-        auto &gs = gUrlSessionGuest.current();
-        void *orig = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(gHttpMutex);
-            orig = LookupOrigTaskImpLocked(gs.origTaskResumeByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResume));
-        }
-        if (orig) {
-            using OrigFn = void (*)(void *, void *);
-            reinterpret_cast<OrigFn>(orig)(self, cmd);
-        }
-        return;
-    }
-
     PendingHttpRequest pending;
     pending.requestId = reqId;
     pending.handle = handle;
@@ -671,15 +781,18 @@ void HookTaskResume(void *self, void *cmd)
     if (pending.method.empty()) pending.method = "GET";
 
     std::unordered_map<std::string, std::string> hdrMap;
-    if (sessionObj) {
-        void *cfg = calls.callObject(sessionObj, "configuration");
-        if (cfg) {
-            void *addHdrs = calls.callObject(cfg, "HTTPAdditionalHeaders");
-            CollectHeadersFromDict(calls, addHdrs, hdrMap);
-        }
+    void *cfg = sessionObj ? calls.callObject(sessionObj, "configuration") : nullptr;
+    if (cfg) {
+        void *addHdrs = calls.callObject(cfg, "HTTPAdditionalHeaders");
+        CollectHeadersFromDict(calls, addHdrs, hdrMap);
     }
     void *reqHdrs = calls.callObject(reqObj, "allHTTPHeaderFields");
     CollectHeadersFromDict(calls, reqHdrs, hdrMap);
+    InjectStoredCookiesIntoHeaders(calls, sessionObj, reqObj, urlObj, hdrMap);
+    if (!HasHeaderCaseInsensitive(hdrMap, "user-agent")) {
+        hdrMap["User-Agent"] =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+    }
     for (auto &kv : hdrMap) {
         pending.headers.emplace_back(std::move(kv.first), std::move(kv.second));
     }
@@ -692,11 +805,22 @@ void HookTaskResume(void *self, void *cmd)
     }
 
     using TimeoutFn = double (*)(void *, void *);
+    double reqTimeout = 0.0;
     if (void *imp = calls.lookup(reqObj, "timeoutInterval")) {
-        const double t = reinterpret_cast<TimeoutFn>(imp)(reqObj, calls.selector("timeoutInterval"));
-        if (t > 1.0 && t < 120.0) {
-            pending.timeoutMs = static_cast<uint32_t>(t * 1000.0);
+        reqTimeout = reinterpret_cast<TimeoutFn>(imp)(reqObj, calls.selector("timeoutInterval"));
+    }
+    double cfgTimeout = 0.0;
+    if (cfg) {
+        if (void *imp = calls.lookup(cfg, "timeoutIntervalForRequest")) {
+            cfgTimeout = reinterpret_cast<TimeoutFn>(imp)(cfg, calls.selector("timeoutIntervalForRequest"));
         }
+    }
+    double effectiveTimeout = reqTimeout;
+    if ((reqTimeout <= 0.0 || reqTimeout == 60.0) && cfgTimeout > 0.0 && cfgTimeout != 60.0) {
+        effectiveTimeout = cfgTimeout;
+    }
+    if (effectiveTimeout >= 0.5 && effectiveTimeout <= 600.0) {
+        pending.timeoutMs = static_cast<uint32_t>(effectiveTimeout * 1000.0);
     }
 
     // Live WeatherKit v2 <-> Open-Meteo bridge:
@@ -790,6 +914,89 @@ void HookTaskResume(void *self, void *cmd)
     if (!submitted) {
         OnRustHttpComplete(pending.requestId, 0, "{}", 2, nullptr, 0, -1009, "rust-http-init-failed", 21);
     }
+}
+
+void HookTaskResume(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    uint64_t reqId = 0;
+    void *sessionObj = nullptr;
+    void *reqObj = nullptr;
+    void *uploadDataObj = nullptr;
+    uint64_t handle = 0;
+    bool intercepted = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gReqIdByTaskPtr.find(self);
+        if (it != gReqIdByTaskPtr.end()) {
+            auto tit = gLiveTasks.find(it->second);
+            if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
+                tit->second.resumed = true;
+                tit->second.state = 0;
+                gTaskStateByPtr[self] = 0; // Running
+                reqId = tit->second.requestId;
+                handle = tit->second.handle;
+                sessionObj = tit->second.session;
+                reqObj = tit->second.request;
+                uploadDataObj = tit->second.uploadData;
+                intercepted = true;
+            } else if (tit != gLiveTasks.end()) {
+                return; // already resumed or cancelled
+            }
+        }
+    }
+    if (!intercepted) {
+        // Fallback for tasks created via concrete CFNetwork factories
+        // (__NSURLSessionLocal, Swift URLSession async data(for:), etc.) that bypassed
+        // the NSURLSession base-class factory swizzles.
+        void *req = calls.lookup(self, "currentRequest") ? calls.callObject(self, "currentRequest") : nullptr;
+        if (!req && calls.lookup(self, "originalRequest")) req = calls.callObject(self, "originalRequest");
+        void *urlObj = req ? calls.callObject(req, "URL") : nullptr;
+        void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
+        const std::string fallbackUrl = GuestStringToUtf8(calls, absObj);
+        if (fallbackUrl.rfind("http://", 0) == 0 || fallbackUrl.rfind("https://", 0) == 0) {
+            void *sess = calls.lookup(self, "session") ? calls.callObject(self, "session") : nullptr;
+            if (!sess && calls.lookup(self, "_session")) sess = calls.callObject(self, "_session");
+            const char *tcls = calls.getClassName(calls.getObjectClass(self));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                "NSURLSession fallback resume intercept cls=%{public}s sess=%{public}p url=%{public}s",
+                tcls ? tcls : "?", sess, fallbackUrl.c_str());
+            RegisterLiveTask(calls, sess, self, req, nullptr, nullptr,
+                tcls && std::strstr(tcls, "Download") != nullptr);
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            auto it = gReqIdByTaskPtr.find(self);
+            if (it != gReqIdByTaskPtr.end()) {
+                auto tit = gLiveTasks.find(it->second);
+                if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
+                    tit->second.resumed = true;
+                    tit->second.state = 0;
+                    gTaskStateByPtr[self] = 0;
+                    reqId = tit->second.requestId;
+                    handle = tit->second.handle;
+                    sessionObj = tit->second.session;
+                    reqObj = tit->second.request;
+                    uploadDataObj = tit->second.uploadData;
+                    intercepted = true;
+                }
+            }
+        }
+    }
+    if (!intercepted) {
+        auto &gs = gUrlSessionGuest.current();
+        void *orig = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            orig = LookupOrigTaskImpLocked(gs.origTaskResumeByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResume));
+        }
+        if (orig) {
+            using OrigFn = void (*)(void *, void *);
+            reinterpret_cast<OrigFn>(orig)(self, cmd);
+        }
+        return;
+    }
+
+    SubmitHttpRequestForTask(calls, reqId, handle, sessionObj, reqObj, uploadDataObj);
 }
 
 void UrlSessionRunLoopTimerCb(void *, void *)
@@ -1243,10 +1450,11 @@ void *ParseHeadersJsonToDict(GuestSceneCalls &calls, const std::string &headersJ
     for (uint64_t i = 0; i < count; ++i) {
         void *k = reinterpret_cast<AtIdxFn>(atIdxImp)(keys, calls.selector("objectAtIndex:"), i);
         if (!k) continue;
-        if (!bodyIsGzip) {
-            std::string ks = GuestStringToUtf8(calls, k);
-            for (char &ch : ks) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-            if (ks == "content-encoding" || ks == "content-length") continue;
+        std::string ks = GuestStringToUtf8(calls, k);
+        for (char &ch : ks) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (ks == "x-harmonios-final-url") continue;
+        if (!bodyIsGzip && (ks == "content-encoding" || ks == "content-length")) {
+            continue;
         }
         void *v = calls.callObjects(parsed, "objectForKey:", k);
         if (!v) continue;
@@ -1309,6 +1517,68 @@ bool GuestRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
     return reinterpret_cast<Fn>(imp)(obj, calls.selector("respondsToSelector:"), calls.selector(selName));
 }
 
+void HookWKCookieGetAll(void *, void *, void *completionBlock)
+{
+    if (!completionBlock) return;
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    void *storageCls = calls.getClass("NSHTTPCookieStorage");
+    void *storage = storageCls ? calls.callObject(storageCls, "sharedHTTPCookieStorage") : nullptr;
+    void *cookies = (storage && calls.lookup(storage, "cookies")) ? calls.callObject(storage, "cookies") : nullptr;
+    if (!cookies) {
+        void *arrCls = calls.getClass("NSArray");
+        cookies = arrCls ? calls.callObject(arrCls, "array") : nullptr;
+    }
+    auto *lit = reinterpret_cast<GuestBlockLiteral *>(completionBlock);
+    const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (fnAddr) {
+        using CbFn = void (*)(void *, void *);
+        reinterpret_cast<CbFn>(fnAddr)(completionBlock, cookies);
+    }
+}
+
+void HookWKCookieSet(void *, void *, void *cookieObj, void *completionBlock)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (cookieObj) {
+        void *storageCls = calls.getClass("NSHTTPCookieStorage");
+        void *storage = storageCls ? calls.callObject(storageCls, "sharedHTTPCookieStorage") : nullptr;
+        if (storage && calls.lookup(storage, "setCookie:")) {
+            calls.callObjects(storage, "setCookie:", cookieObj);
+        }
+    }
+    if (completionBlock) {
+        auto *lit = reinterpret_cast<GuestBlockLiteral *>(completionBlock);
+        const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+        if (fnAddr) {
+            using CbFn = void (*)(void *);
+            reinterpret_cast<CbFn>(fnAddr)(completionBlock);
+        }
+    }
+}
+
+void HookWKCookieDelete(void *, void *, void *cookieObj, void *completionBlock)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (cookieObj) {
+        void *storageCls = calls.getClass("NSHTTPCookieStorage");
+        void *storage = storageCls ? calls.callObject(storageCls, "sharedHTTPCookieStorage") : nullptr;
+        if (storage && calls.lookup(storage, "deleteCookie:")) {
+            calls.callObjects(storage, "deleteCookie:", cookieObj);
+        }
+    }
+    if (completionBlock) {
+        auto *lit = reinterpret_cast<GuestBlockLiteral *>(completionBlock);
+        const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+        if (fnAddr) {
+            using CbFn = void (*)(void *);
+            reinterpret_cast<CbFn>(fnAddr)(completionBlock);
+        }
+    }
+}
+
 } // namespace
 
 void ResetUrlSessionKit()
@@ -1332,6 +1602,13 @@ void ResetUrlSessionKit()
             }
             for (uint64_t reqId : removedReqIds) {
                 gWeatherKitReqs.erase(reqId);
+            }
+            for (auto rit = gAwaitingRedirect.begin(); rit != gAwaitingRedirect.end(); ) {
+                if (rit->second.live.handle == myHandle) {
+                    rit = gAwaitingRedirect.erase(rit);
+                } else {
+                    ++rit;
+                }
             }
             if (!removedReqIds.empty()) {
                 gPendingResps.erase(
@@ -1425,6 +1702,16 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
             }
         }
     }
+    if (!CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+        if (void *wkCookieCls = calls.getClass("WKHTTPCookieStore")) {
+            gs.origWkGetAllCookies = SwizzleInstanceMethod(calls, wkCookieCls,
+                "getAllCookies:", reinterpret_cast<void *>(HookWKCookieGetAll));
+            gs.origWkSetCookie = SwizzleInstanceMethod(calls, wkCookieCls,
+                "setCookie:completionHandler:", reinterpret_cast<void *>(HookWKCookieSet));
+            gs.origWkDeleteCookie = SwizzleInstanceMethod(calls, wkCookieCls,
+                "deleteCookie:completionHandler:", reinterpret_cast<void *>(HookWKCookieDelete));
+        }
+    }
     gs.installed = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
         "Installed NSURLSession -> HarmonyOS NetworkKit bridge (taskClasses=%{public}d)", swizzledTasks);
@@ -1470,6 +1757,11 @@ void AsyncDispositionInvoke(void *rawBlock, int64_t disposition)
             }
         } else {
             void *cancelErr = MakeGuestUrlError(calls, -999, "cancelled");
+            {
+                std::lock_guard<std::mutex> lock(gHttpMutex);
+                gTaskErrorByPtr[item.live.task] = cancelErr;
+                gTaskStateByPtr[item.live.task] = 3;
+            }
             if (GuestRespondsTo(calls, item.delegate, "URLSession:task:didCompleteWithError:")) {
                 calls.callObjects(item.delegate, "URLSession:task:didCompleteWithError:",
                     item.live.session, item.live.task, cancelErr);
@@ -1484,11 +1776,249 @@ void AsyncDispositionInvoke(void *rawBlock, int64_t disposition)
         gTaskStateByPtr.erase(item.live.task);
     }
     ReleaseGuestObj(calls, item.nsData);
+    ReleaseGuestObj(calls, item.nsResp);
     ReleaseGuestObj(calls, item.delegate);
     ReleaseGuestObj(calls, item.live.uploadData);
     ReleaseGuestObj(calls, item.live.request);
     ReleaseGuestObj(calls, item.live.task);
     ReleaseGuestObj(calls, item.live.session);
+}
+
+bool DeliverCompletedTaskResponse(
+    GuestSceneCalls &calls,
+    const LiveUrlTask &live,
+    const PendingHttpResponse &resp,
+    void *nsResp,
+    void *nsData,
+    void *nsErr)
+{
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        gTaskResponseByPtr[live.task] = nsResp;
+        gTaskErrorByPtr[live.task] = nsErr;
+        gTaskStateByPtr[live.task] = 3; // Completed
+    }
+
+    void *dlFileUrl = (live.isDownload && resp.errorCode == 0 && nsData)
+        ? WriteDownloadTempFileUrl(calls, resp.requestId, nsData)
+        : nullptr;
+
+    if (live.completionBlock) {
+        auto *lit = reinterpret_cast<GuestBlockLiteral *>(live.completionBlock);
+        const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+        if (fnAddr) {
+            using CbFn = void (*)(void *, void *, void *, void *);
+            reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, live.isDownload ? dlFileUrl : nsData, nsResp, nsErr);
+        }
+        ReleaseGuestBlock(live.completionBlock);
+    } else if (live.session || live.task) {
+        void *del = (live.task && calls.lookup(live.task, "delegate"))
+            ? calls.callObject(live.task, "delegate") : nullptr;
+        if (!del && live.session) del = calls.callObject(live.session, "delegate");
+        if (del) {
+            if (resp.errorCode == 0) {
+                if (live.isDownload) {
+                    if (!resp.body.empty() &&
+                        GuestRespondsTo(calls, del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:")) {
+                        void *imp = calls.lookup(del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:");
+                        if (imp) {
+                            using ProgFn = void (*)(void *, void *, void *, void *, int64_t, int64_t, int64_t);
+                            const int64_t sz = static_cast<int64_t>(resp.body.size());
+                            reinterpret_cast<ProgFn>(imp)(
+                                del, calls.selector("URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:"),
+                                live.session, live.task, sz, sz, sz);
+                        }
+                    }
+                    if (dlFileUrl &&
+                        GuestRespondsTo(calls, del, "URLSession:downloadTask:didFinishDownloadingToURL:")) {
+                        calls.callObjects(del, "URLSession:downloadTask:didFinishDownloadingToURL:",
+                            live.session, live.task, dlFileUrl);
+                    }
+                } else {
+                    if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
+                        void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
+                        if (imp) {
+                            auto &gs = gUrlSessionGuest.current();
+                            if (!gs.dispositionBlock.isa) {
+                                gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
+                            }
+                            const uint64_t dispId = gNextDispositionId.fetch_add(1, std::memory_order_relaxed);
+                            RetainGuestObj(calls, del);
+                            RetainGuestObj(calls, nsResp);
+                            RetainGuestObj(calls, nsData);
+                            auto box = std::make_unique<DispositionBlockBox>(DispositionBlockBox {
+                                gs.dispositionBlock.isa,
+                                (1 << 28), // BLOCK_IS_GLOBAL
+                                0,
+                                AsyncDispositionInvoke,
+                                &gAsyncDispositionBlockDesc,
+                                dispId,
+                            });
+                            DispositionBlockBox *boxPtr = box.get();
+                            {
+                                std::lock_guard<std::mutex> lock(gHttpMutex);
+                                PendingDispositionDelivery pendingDel;
+                                pendingDel.live = live;
+                                pendingDel.delegate = del;
+                                pendingDel.nsResp = nsResp;
+                                pendingDel.nsData = nsData;
+                                pendingDel.bodySize = resp.body.size();
+                                gAwaitingDisposition[dispId] = std::move(pendingDel);
+                                gDispositionBoxes.push_back(std::move(box));
+                                if (gDispositionBoxes.size() > 512) {
+                                    gDispositionBoxes.pop_front();
+                                }
+                            }
+                            using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
+                            reinterpret_cast<RecvRespFn>(imp)(
+                                del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
+                                live.session, live.task, nsResp, boxPtr);
+                            // Remaining delivery (didReceiveData + didCompleteWithError + release)
+                            // is owned by AsyncDispositionInvoke once the delegate calls completionHandler.
+                            return true;
+                        }
+                    }
+                    if (nsData && !resp.body.empty() &&
+                        GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveData:")) {
+                        calls.callObjects(del, "URLSession:dataTask:didReceiveData:",
+                            live.session, live.task, nsData);
+                    }
+                }
+                if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
+                    calls.callObjects(del, "URLSession:task:didCompleteWithError:",
+                        live.session, live.task, nullptr);
+                }
+            } else {
+                if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
+                    calls.callObjects(del, "URLSession:task:didCompleteWithError:",
+                        live.session, live.task, nsErr);
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        gTaskResponseByPtr.erase(live.task);
+        gTaskErrorByPtr.erase(live.task);
+        gTaskStateByPtr.erase(live.task);
+    }
+
+    ReleaseGuestObj(calls, live.uploadData);
+    ReleaseGuestObj(calls, live.request);
+    ReleaseGuestObj(calls, live.task);
+    ReleaseGuestObj(calls, live.session);
+    return true;
+}
+
+void ResubmitRedirectedTask(GuestSceneCalls &calls, LiveUrlTask live, void *newRequest, bool clearUploadBody)
+{
+    if (!newRequest) return;
+    RetainGuestObj(calls, newRequest);
+    ReleaseGuestObj(calls, live.request);
+    live.request = newRequest;
+    if (clearUploadBody && live.uploadData) {
+        ReleaseGuestObj(calls, live.uploadData);
+        live.uploadData = nullptr;
+    }
+    live.redirectCount += 1;
+    live.requestId = gNextReqId.fetch_add(1, std::memory_order_relaxed);
+    live.resumed = true;
+    live.state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        gReqIdByTaskPtr[live.task] = live.requestId;
+        gTaskStateByPtr[live.task] = 0; // Running
+        gLiveTasks[live.requestId] = live;
+    }
+    SubmitHttpRequestForTask(calls, live.requestId, live.handle, live.session, live.request, live.uploadData);
+}
+
+void AsyncRedirectInvoke(void *rawBlock, void *chosenRequest)
+{
+    if (!rawBlock) return;
+    GuestX18Guard guard;
+    auto *box = reinterpret_cast<RedirectBlockBox *>(rawBlock);
+    const uint64_t redirId = box->pendingId;
+    PendingRedirectDelivery item;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gAwaitingRedirect.find(redirId);
+        if (it != gAwaitingRedirect.end()) {
+            item = std::move(it->second);
+            gAwaitingRedirect.erase(it);
+            found = true;
+        }
+    }
+    if (!found) return;
+
+    GuestSceneCalls calls;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "HTTP redirect completion id=%{public}llu follow=%{public}d hops=%{public}d",
+        static_cast<unsigned long long>(item.live.requestId),
+        chosenRequest ? 1 : 0, item.live.redirectCount + 1);
+
+    if (chosenRequest) {
+        void *methodObj = calls.callObject(chosenRequest, "HTTPMethod");
+        const std::string m = GuestStringToUtf8(calls, methodObj);
+        const bool clearBody = (m.empty() || m == "GET" || m == "HEAD");
+        ResubmitRedirectedTask(calls, std::move(item.live), chosenRequest, clearBody);
+    } else {
+        DeliverCompletedTaskResponse(calls, item.live, item.resp, item.nsResp, item.nsData, nullptr);
+    }
+    ReleaseGuestObj(calls, item.nsData);
+    ReleaseGuestObj(calls, item.nsResp);
+    ReleaseGuestObj(calls, item.delegate);
+}
+
+void *BuildRedirectRequest(GuestSceneCalls &calls, void *origReq, void *origUrlObj, int32_t statusCode, const std::string &location)
+{
+    if (location.empty()) return nullptr;
+    void *urlCls = calls.getClass("NSURL");
+    void *locStr = Utf8ToGuestString(calls, location.c_str());
+    if (!urlCls || !locStr) return nullptr;
+    void *relUrl = calls.lookup(urlCls, "URLWithString:relativeToURL:")
+        ? calls.callObjects(urlCls, "URLWithString:relativeToURL:", locStr, origUrlObj)
+        : calls.callObjects(urlCls, "URLWithString:", locStr);
+    void *absUrl = (relUrl && calls.lookup(relUrl, "absoluteURL"))
+        ? calls.callObject(relUrl, "absoluteURL") : relUrl;
+    if (!absUrl) return nullptr;
+    const std::string absStr = GuestStringToUtf8(calls, calls.callObject(absUrl, "absoluteString"));
+    if (absStr.rfind("http://", 0) != 0 && absStr.rfind("https://", 0) != 0) {
+        return nullptr;
+    }
+
+    void *mutReq = nullptr;
+    if (origReq && calls.lookup(origReq, "mutableCopy")) {
+        mutReq = calls.callObject(origReq, "mutableCopy");
+        if (mutReq) calls.callObject(mutReq, "autorelease");
+    }
+    if (!mutReq) {
+        void *mutCls = calls.getClass("NSMutableURLRequest");
+        if (mutCls) mutReq = calls.callObjects(mutCls, "requestWithURL:", absUrl);
+    }
+    if (!mutReq) return nullptr;
+
+    calls.callObjects(mutReq, "setURL:", absUrl);
+    if (void *cookieKey = Utf8ToGuestString(calls, "Cookie")) {
+        if (calls.lookup(mutReq, "setValue:forHTTPHeaderField:")) {
+            calls.callObjects(mutReq, "setValue:forHTTPHeaderField:", nullptr, cookieKey);
+        }
+    }
+    const std::string origMethod = origReq ? GuestStringToUtf8(calls, calls.callObject(origReq, "HTTPMethod")) : std::string("GET");
+    if (statusCode == 303 || ((statusCode == 301 || statusCode == 302) && origMethod == "POST")) {
+        if (void *getStr = Utf8ToGuestString(calls, "GET")) {
+            calls.callObjects(mutReq, "setHTTPMethod:", getStr);
+        }
+        calls.callObjects(mutReq, "setHTTPBody:", nullptr);
+        if (void *clKey = Utf8ToGuestString(calls, "Content-Length")) {
+            if (calls.lookup(mutReq, "setValue:forHTTPHeaderField:")) {
+                calls.callObjects(mutReq, "setValue:forHTTPHeaderField:", nullptr, clKey);
+            }
+        }
+    }
+    return mutReq;
 }
 
 bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
@@ -1517,15 +2047,48 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
         gPendingRespCount.store(static_cast<uint32_t>(gPendingResps.size()), std::memory_order_release);
     }
     bool delivered = false;
-    for (const auto &entry : ready) {
-        const auto &live = entry.first;
-        const auto &resp = entry.second;
+    for (auto &entry : ready) {
+        auto &live = entry.first;
+        auto &resp = entry.second;
 
         void *urlObj = live.request ? calls.callObject(live.request, "URL") : nullptr;
+        void *effectiveUrlObj = urlObj;
+        std::string finalUrlStr = resp.finalUrl;
+        if (finalUrlStr.empty() && !resp.headersJson.empty() &&
+            resp.headersJson.find("x-harmonios-final-url") != std::string::npos) {
+            void *jsonCls = calls.getClass("NSJSONSerialization");
+            void *dataCls = calls.getClass("NSData");
+            if (jsonCls && dataCls) {
+                void *dataImp = calls.lookup(dataCls, "dataWithBytes:length:");
+                void *jsonImp = calls.lookup(jsonCls, "JSONObjectWithData:options:error:");
+                if (dataImp && jsonImp) {
+                    using DataFn = void *(*)(void *, void *, const void *, uint64_t);
+                    using JsonFn = void *(*)(void *, void *, void *, uint64_t, void *);
+                    void *jd = reinterpret_cast<DataFn>(dataImp)(
+                        dataCls, calls.selector("dataWithBytes:length:"), resp.headersJson.data(), resp.headersJson.size());
+                    void *parsed = jd ? reinterpret_cast<JsonFn>(jsonImp)(
+                        jsonCls, calls.selector("JSONObjectWithData:options:error:"), jd, 0, nullptr) : nullptr;
+                    if (parsed) {
+                        finalUrlStr = ExtractHeaderCaseInsensitive(calls, parsed, "x-harmonios-final-url");
+                    }
+                }
+            }
+        }
+        if (!finalUrlStr.empty()) {
+            void *urlCls = calls.getClass("NSURL");
+            void *finalStrObj = Utf8ToGuestString(calls, finalUrlStr.c_str());
+            void *parsedFinalUrl = (urlCls && finalStrObj)
+                ? calls.callObjects(urlCls, "URLWithString:", finalStrObj)
+                : nullptr;
+            if (parsedFinalUrl) effectiveUrlObj = parsedFinalUrl;
+        }
         const bool bodyIsGzip = resp.body.size() >= 2 && resp.body[0] == 0x1f && resp.body[1] == 0x8b;
         void *nsResp = (resp.errorCode == 0)
-            ? MakeGuestHttpResponse(calls, urlObj, resp.statusCode, resp.headersJson, bodyIsGzip)
+            ? MakeGuestHttpResponse(calls, effectiveUrlObj, resp.statusCode, resp.headersJson, bodyIsGzip)
             : nullptr;
+        if (resp.errorCode == 0 && nsResp && effectiveUrlObj) {
+            SyncResponseCookiesToStorage(calls, live.session, live.request, effectiveUrlObj, nsResp);
+        }
         void *nsData = (resp.errorCode == 0)
             ? MakeGuestNSData(calls, resp.body)
             : nullptr;
@@ -1540,122 +2103,71 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
             live.completionBlock ? 1 : 0);
         EmitRespTraceLog(resp);
 
-        {
-            std::lock_guard<std::mutex> lock(gHttpMutex);
-            gTaskResponseByPtr[live.task] = nsResp;
-            gTaskErrorByPtr[live.task] = nsErr;
-            gTaskStateByPtr[live.task] = 3; // Completed
-        }
-
-        void *dlFileUrl = (live.isDownload && resp.errorCode == 0 && nsData)
-            ? WriteDownloadTempFileUrl(calls, resp.requestId, nsData)
-            : nullptr;
-
-        if (live.completionBlock) {
-            auto *lit = reinterpret_cast<GuestBlockLiteral *>(live.completionBlock);
-            const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
-            if (fnAddr) {
-                using CbFn = void (*)(void *, void *, void *, void *);
-                reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, live.isDownload ? dlFileUrl : nsData, nsResp, nsErr);
-            }
-            ReleaseGuestBlock(live.completionBlock);
-        } else if (live.session || live.task) {
-            void *del = (live.task && calls.lookup(live.task, "delegate"))
-                ? calls.callObject(live.task, "delegate") : nullptr;
-            if (!del && live.session) del = calls.callObject(live.session, "delegate");
-            if (del) {
-                if (resp.errorCode == 0) {
-                    if (live.isDownload) {
-                        if (!resp.body.empty() &&
-                            GuestRespondsTo(calls, del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:")) {
-                            void *imp = calls.lookup(del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:");
-                            if (imp) {
-                                using ProgFn = void (*)(void *, void *, void *, void *, int64_t, int64_t, int64_t);
-                                const int64_t sz = static_cast<int64_t>(resp.body.size());
-                                reinterpret_cast<ProgFn>(imp)(
-                                    del, calls.selector("URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:"),
-                                    live.session, live.task, sz, sz, sz);
+        const bool isRedirectStatus = (resp.errorCode == 0 && nsResp && urlObj && live.redirectCount < 10 &&
+            (resp.statusCode == 301 || resp.statusCode == 302 || resp.statusCode == 303 ||
+             resp.statusCode == 307 || resp.statusCode == 308));
+        if (isRedirectStatus) {
+            void *allHdrs = calls.callObject(nsResp, "allHeaderFields");
+            const std::string location = ExtractHeaderCaseInsensitive(calls, allHdrs, "location");
+            void *newReq = BuildRedirectRequest(calls, live.request, urlObj, resp.statusCode, location);
+            if (newReq) {
+                void *del = (live.task && calls.lookup(live.task, "delegate"))
+                    ? calls.callObject(live.task, "delegate") : nullptr;
+                if (!del && live.session) del = calls.callObject(live.session, "delegate");
+                if (del && GuestRespondsTo(calls, del, "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")) {
+                    void *imp = calls.lookup(del, "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:");
+                    if (imp) {
+                        auto &gs = gUrlSessionGuest.current();
+                        if (!gs.dispositionBlock.isa) {
+                            gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
+                        }
+                        const uint64_t redirId = gNextRedirectId.fetch_add(1, std::memory_order_relaxed);
+                        RetainGuestObj(calls, del);
+                        RetainGuestObj(calls, nsResp);
+                        RetainGuestObj(calls, nsData);
+                        auto box = std::make_unique<RedirectBlockBox>(RedirectBlockBox {
+                            gs.dispositionBlock.isa,
+                            (1 << 28), // BLOCK_IS_GLOBAL
+                            0,
+                            AsyncRedirectInvoke,
+                            &gAsyncRedirectBlockDesc,
+                            redirId,
+                        });
+                        RedirectBlockBox *boxPtr = box.get();
+                        void *redirSess = live.session;
+                        void *redirTask = live.task;
+                        {
+                            std::lock_guard<std::mutex> lock(gHttpMutex);
+                            PendingRedirectDelivery pendingRedir;
+                            pendingRedir.live = std::move(live);
+                            pendingRedir.resp = std::move(resp);
+                            pendingRedir.delegate = del;
+                            pendingRedir.nsResp = nsResp;
+                            pendingRedir.nsData = nsData;
+                            gAwaitingRedirect[redirId] = std::move(pendingRedir);
+                            gRedirectBoxes.push_back(std::move(box));
+                            if (gRedirectBoxes.size() > 256) {
+                                gRedirectBoxes.pop_front();
                             }
                         }
-                        if (dlFileUrl &&
-                            GuestRespondsTo(calls, del, "URLSession:downloadTask:didFinishDownloadingToURL:")) {
-                            calls.callObjects(del, "URLSession:downloadTask:didFinishDownloadingToURL:",
-                                live.session, live.task, dlFileUrl);
-                        }
-                    } else {
-                        if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
-                            void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
-                            if (imp) {
-                                auto &gs = gUrlSessionGuest.current();
-                                if (!gs.dispositionBlock.isa) {
-                                    gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
-                                }
-                                const uint64_t dispId = gNextDispositionId.fetch_add(1, std::memory_order_relaxed);
-                                RetainGuestObj(calls, del);
-                                RetainGuestObj(calls, nsData);
-                                auto box = std::make_unique<DispositionBlockBox>(DispositionBlockBox {
-                                    gs.dispositionBlock.isa,
-                                    (1 << 28), // BLOCK_IS_GLOBAL
-                                    0,
-                                    AsyncDispositionInvoke,
-                                    &gAsyncDispositionBlockDesc,
-                                    dispId,
-                                });
-                                DispositionBlockBox *boxPtr = box.get();
-                                {
-                                    std::lock_guard<std::mutex> lock(gHttpMutex);
-                                    PendingDispositionDelivery pendingDel;
-                                    pendingDel.live = live;
-                                    pendingDel.delegate = del;
-                                    pendingDel.nsData = nsData;
-                                    pendingDel.bodySize = resp.body.size();
-                                    gAwaitingDisposition[dispId] = std::move(pendingDel);
-                                    gDispositionBoxes.push_back(std::move(box));
-                                    if (gDispositionBoxes.size() > 512) {
-                                        gDispositionBoxes.pop_front();
-                                    }
-                                }
-                                using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
-                                reinterpret_cast<RecvRespFn>(imp)(
-                                    del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
-                                    live.session, live.task, nsResp, boxPtr);
-                                // Remaining delivery (didReceiveData + didCompleteWithError + release)
-                                // is owned by AsyncDispositionInvoke once the delegate calls completionHandler.
-                                delivered = true;
-                                continue;
-                            }
-                        }
-                        if (nsData && !resp.body.empty() &&
-                            GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveData:")) {
-                            calls.callObjects(del, "URLSession:dataTask:didReceiveData:",
-                                live.session, live.task, nsData);
-                        }
-                    }
-                    if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
-                        calls.callObjects(del, "URLSession:task:didCompleteWithError:",
-                            live.session, live.task, nullptr);
-                    }
-                } else {
-                    if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
-                        calls.callObjects(del, "URLSession:task:didCompleteWithError:",
-                            live.session, live.task, nsErr);
+                        using RedirFn = void (*)(void *, void *, void *, void *, void *, void *, void *);
+                        reinterpret_cast<RedirFn>(imp)(
+                            del, calls.selector("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"),
+                            redirSess, redirTask, nsResp, newReq, boxPtr);
+                        delivered = true;
+                        continue;
                     }
                 }
+                const bool clearBody = (resp.statusCode == 303 || resp.statusCode == 301 || resp.statusCode == 302);
+                ResubmitRedirectedTask(calls, std::move(live), newReq, clearBody);
+                delivered = true;
+                continue;
             }
         }
 
-        {
-            std::lock_guard<std::mutex> lock(gHttpMutex);
-            gTaskResponseByPtr.erase(live.task);
-            gTaskErrorByPtr.erase(live.task);
-            gTaskStateByPtr.erase(live.task);
+        if (DeliverCompletedTaskResponse(calls, live, resp, nsResp, nsData, nsErr)) {
+            delivered = true;
         }
-
-        ReleaseGuestObj(calls, live.uploadData);
-        ReleaseGuestObj(calls, live.request);
-        ReleaseGuestObj(calls, live.task);
-        ReleaseGuestObj(calls, live.session);
-        delivered = true;
     }
     if (delivered) {
         auto &session = CurrentSession();
@@ -1687,6 +2199,11 @@ extern "C" bool hm_urlsession_post_response(
     resp.requestId = requestId;
     resp.statusCode = statusCode;
     if (headersJson) resp.headersJson = headersJson;
+    char finalUrlBuf[4096];
+    const size_t finalUrlLen = hm_rust_http_take_final_url(requestId, finalUrlBuf, sizeof(finalUrlBuf));
+    if (finalUrlLen > 0 && finalUrlLen < sizeof(finalUrlBuf)) {
+        resp.finalUrl.assign(finalUrlBuf, finalUrlLen);
+    }
     if (body && bodyLen > 0) resp.body.assign(body, body + bodyLen);
     resp.errorCode = errorCode;
     if (errorMsg) resp.errorMsg = errorMsg;

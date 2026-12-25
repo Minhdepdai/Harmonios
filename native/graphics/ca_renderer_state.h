@@ -103,6 +103,24 @@ struct HandleEntry {
     uint64_t noCopyBufHandle = 0;
     uint64_t noCopyCopyOffset = 0;
     uint64_t noCopyCopyLen = 0;
+    void *noCopyDstPtr = nullptr;
+    uint64_t noCopyDstLen = 0;
+    uint64_t noCopyLastHash = 0;
+    bool noCopySyncedOnce = false;
+    bool noCopyDirty = true;
+    // Cached immutable MTLTexture descriptor fields (avoids repeated Rust FFI lookups).
+    bool texInfoValid = false;
+    uint64_t texDeviceRegistryId = 0;
+    uint64_t texWidth = 0, texHeight = 0, texDepth = 1;
+    uint64_t texMipCount = 1, texArrayLen = 1, texSampleCount = 1;
+    uint64_t texType = 2, texFormat = 0, texUsage = 0, texStorage = 0;
+    uint64_t texCpuCacheMode = 0, texHazardTrackingMode = 0, texResourceOptions = 0;
+    bool texAllowGpuOptimized = true;
+    // Real MTLDepthStencilState read/write flags queried by QuartzCore for stencil masks/clipping.
+    bool dsReadsDepth = false;
+    bool dsWritesDepth = false;
+    bool dsReadsStencil = false;
+    bool dsWritesStencil = false;
     void *parentTexture = nullptr;
     uint64_t parentRelativeLevel = 0;
     uint64_t parentRelativeSlice = 0;

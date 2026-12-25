@@ -5,7 +5,10 @@
 #include "bgra_frame.h"
 #include "ca_layer_renderer.h"
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -13,6 +16,9 @@
 #include <thread>
 #include <unistd.h>
 #include <sys/syscall.h>
+
+extern "C" int hm_ca_renderer_readback_texture(void *tex, uint8_t *out, size_t outLen,
+    uint32_t w, uint32_t h);
 
 namespace hm::probe {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -729,7 +735,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             if (phase == 0 && CurrentSession().logicalPid && hm_guest_pac_is_stripped()) {
                 using Rehit = void *(*)(void *, void *, bool);
                 const auto rehit = reinterpret_cast<Rehit>(GuestObjcRuntimeSymbol("UITouch.rehitTest"));
-                void *container = rehit ? rehit(touch, event, true) : nullptr;
+                void *container = rehit ? rehit(touch, event, true) : targetView;
                 if (container) {
                     const auto *className = getClassName(getObjectClass(container));
                     if (container == targetView && className &&
@@ -813,6 +819,18 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     }
                     callObjects(touch, "_setResponder:", container);
                     callObjects(event, "_addGestureRecognizersFromContainer:toTouch:", container, touch);
+                    if (!rehit) {
+                        void *seen = activeWindow;
+                        void *cur = callObject(container, "superview");
+                        for (int depth = 0; cur && depth < 32; ++depth) {
+                            void *grs = callObject(cur, "gestureRecognizers");
+                            if (grs && callCount(grs, "count") > 0) {
+                                callObjects(event, "_addGestureRecognizersFromContainer:toTouch:", cur, touch);
+                            }
+                            if (cur == seen) break;
+                            cur = callObject(cur, "superview");
+                        }
+                    }
                 }
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                     "Native hit-test: responder=%{public}p class=%{public}s view=%{public}p gestures=%{public}lu",
@@ -929,6 +947,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
                 callCount(targetView, "canBecomeFirstResponder");
             if (phase == 0 && !hostText && CurrentSession().guestTextTarget) {
+                HandleSearchBarCancelTouchIfApplicable(CurrentSession(), *this, targetView);
                 void *previous = CurrentSession().guestTextTarget;
                 CurrentSession().guestTextTarget = nullptr;
                 {
@@ -1213,6 +1232,53 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
 }
 
 
+struct GuestLanguageOrder {
+    const char *primary;
+    const char *secondary;
+};
+
+static GuestLanguageOrder ResolveGuestLanguageOrder()
+{
+    static const GuestLanguageOrder cached = []() -> GuestLanguageOrder {
+        auto classify = [](const char *val) -> int {
+            if (!val || !val[0]) return 0;
+            const char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(val[0])));
+            const char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(val[1])));
+            if (c0 == 'e' && c1 == 'n') return 1; // English
+            if (c0 == 'z' && c1 == 'h') return 2; // Chinese
+            return 0;
+        };
+        for (const char *envKey : {"HM_GUEST_LANG", "LC_ALL", "LC_MESSAGES", "LANG"}) {
+            const int kind = classify(std::getenv(envKey));
+            if (kind == 1) return {"en", "zh-Hans"};
+            if (kind == 2) return {"zh-Hans", "en"};
+        }
+#if defined(__OHOS__)
+        if (void *lib = dlopen("libbegetutil.z.so", RTLD_LAZY | RTLD_LOCAL)) {
+            using GetParamFn = int (*)(const char *, const char *, char *, uint32_t);
+            auto getParam = reinterpret_cast<GetParamFn>(dlsym(lib, "GetParameter"));
+            int detected = 0;
+            if (getParam) {
+                char buf[64] {};
+                if (getParam("persist.global.language", "", buf, sizeof(buf)) > 0) {
+                    detected = classify(buf);
+                }
+                if (detected == 0 && getParam("persist.global.locale", "", buf, sizeof(buf)) > 0) {
+                    detected = classify(buf);
+                }
+            }
+            dlclose(lib);
+            if (detected == 1) return {"en", "zh-Hans"};
+            if (detected == 2) return {"zh-Hans", "en"};
+        }
+#endif
+        return {"zh-Hans", "en"};
+    }();
+    return cached;
+}
+
+static bool IsLastResortGuestFont(void *font);
+
 static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
     GuestX18Guard x18Guard;
     using Dlsym = void *(*)(void *, const char *);
@@ -1243,13 +1309,21 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
     const auto cfRelease = fontCache.cfRelease;
 
     if (ctFontCreateUI && cfStringCreate) {
-        void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
+        const auto langs = ResolveGuestLanguageOrder();
         // CTFont.h: User is 0; System is 2. Requesting User can select
         // LastResort on a guest without a configured user font preference.
         constexpr uint32_t kCTFontUIFontSystem = 2;
-        void *font = ctFontCreateUI(kCTFontUIFontSystem, size, zhStr);
-        if (zhStr && cfRelease) cfRelease(zhStr);
-        if (font) return font;
+        for (const char *langTag : {langs.primary, langs.secondary}) {
+            void *langStr = cfStringCreate(nullptr, langTag, 0x08000100);
+            void *font = ctFontCreateUI(kCTFontUIFontSystem, size, langStr);
+            if (langStr && cfRelease) cfRelease(langStr);
+            if (font) {
+                if (!IsLastResortGuestFont(font)) {
+                    return GuestSceneCalls().callObject(font, "autorelease");
+                }
+                if (cfRelease) cfRelease(font);
+            }
+        }
     }
     if (CurrentSession().g_orig_systemFontOfSize) return CurrentSession().g_orig_systemFontOfSize(self, _cmd, size);
     return nullptr;
@@ -1261,13 +1335,14 @@ static void *Hooked_preferredLanguages(void *self, void *_cmd) {
     void *arrClass = GuestSceneCalls().getClass("NSArray");
     void *strClass = GuestSceneCalls().getClass("NSString");
     if (arrClass && strClass) {
-        void *zh = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("zh-Hans"));
-        void *en = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("en"));
+        const auto langs = ResolveGuestLanguageOrder();
+        void *first = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>(langs.primary));
+        void *second = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>(langs.secondary));
         // The ELF bridge passes fixed arguments in registers. Darwin ARM64
         // variadic arguments use the stack, so arrayWithObjects: would read
         // unrelated caller data as objects after its first argument.
-        void *languages[] = {zh, en};
-        if (zh && en) return GuestSceneCalls().callObjects(arrClass,
+        void *languages[] = {first, second};
+        if (first && second) return GuestSceneCalls().callObjects(arrClass,
             "arrayWithObjects:count:", languages, reinterpret_cast<void *>(2));
     }
     if (CurrentSession().g_orig_preferredLanguages) return CurrentSession().g_orig_preferredLanguages(self, _cmd);
@@ -1431,6 +1506,28 @@ static void *Hooked_monospacedSystemFontOfSizeWeight(void *self, void *_cmd, dou
     return font;
 }
 
+static void *Hooked_preferredFontForTextStyle(void *self, void *_cmd, void *style) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_preferredFontForTextStyle) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_preferredFontForTextStyle(self, _cmd, style);
+    }
+    if (font && !IsLastResortGuestFont(font)) return font;
+    return Hooked_systemFontOfSize(self, _cmd, GuestFontPointSize(font, 0.0));
+}
+
+static void *Hooked_preferredFontForTextStyleTrait(void *self, void *_cmd, void *style, void *traits) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_preferredFontForTextStyleTrait) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_preferredFontForTextStyleTrait(self, _cmd, style, traits);
+    }
+    if (font && !IsLastResortGuestFont(font)) return font;
+    return Hooked_systemFontOfSize(self, _cmd, GuestFontPointSize(font, 0.0));
+}
+
 void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     if (CurrentSession().fontsRegistered) return;
     CurrentSession().fontsRegistered = true;
@@ -1479,6 +1576,14 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         if (void *m5 = classGetInstanceMethod(uiFontMetaClass, selector("monospacedSystemFontOfSize:weight:"))) {
             CurrentSession().g_orig_monospacedSystemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
                 methodSetImp(m5, reinterpret_cast<void *>(&Hooked_monospacedSystemFontOfSizeWeight)));
+        }
+        if (void *m6 = classGetInstanceMethod(uiFontMetaClass, selector("preferredFontForTextStyle:"))) {
+            CurrentSession().g_orig_preferredFontForTextStyle = reinterpret_cast<void *(*)(void *, void *, void *)>(
+                methodSetImp(m6, reinterpret_cast<void *>(&Hooked_preferredFontForTextStyle)));
+        }
+        if (void *m7 = classGetInstanceMethod(uiFontMetaClass, selector("preferredFontForTextStyle:compatibleWithTraitCollection:"))) {
+            CurrentSession().g_orig_preferredFontForTextStyleTrait = reinterpret_cast<void *(*)(void *, void *, void *, void *)>(
+                methodSetImp(m7, reinterpret_cast<void *>(&Hooked_preferredFontForTextStyleTrait)));
         }
 
         void *localeClass = getClass("NSLocale");
@@ -1557,12 +1662,13 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
     const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
 
-    if (cfArrayCreate && cfStringCreate &&
-        CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
-        void *zh = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
-        void *en = cfStringCreate(nullptr, "en", 0x08000100);
-        const void *langsArr[] = { zh, en };
-        void *langsList = cfArrayCreate(nullptr, langsArr, 2, nullptr);
+    if (cfArrayCreate && cfStringCreate) {
+        const auto langs = ResolveGuestLanguageOrder();
+        void *first = cfStringCreate(nullptr, langs.primary, 0x08000100);
+        void *second = cfStringCreate(nullptr, langs.secondary, 0x08000100);
+        const void *langsArr[] = { first, second };
+        void *typeArrayCb = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFTypeArrayCallBacks") : nullptr;
+        void *langsList = cfArrayCreate(nullptr, langsArr, 2, typeArrayCb);
         void *key = cfStringCreate(nullptr, "AppleLanguages", 0x08000100);
         void *kCFPreferencesCurrentApp = cfStringCreate(nullptr, "kCFPreferencesCurrentApplication", 0x08000100);
         void *kCFPreferencesAnyApp = cfStringCreate(nullptr, "kCFPreferencesAnyApplication", 0x08000100);
@@ -1603,8 +1709,8 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
                 if (bundleIdStr) cfPrefGlobalSync(bundleIdStr, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
             }
         }
-        if (zh && cfRelease) cfRelease(zh);
-        if (en && cfRelease) cfRelease(en);
+        if (first && cfRelease) cfRelease(first);
+        if (second && cfRelease) cfRelease(second);
         if (langsList && cfRelease) cfRelease(langsList);
         if (key && cfRelease) cfRelease(key);
         if (kCFPreferencesCurrentApp && cfRelease) cfRelease(kCFPreferencesCurrentApp);
@@ -1653,7 +1759,7 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
                     if (cfRelease) cfRelease(prov);
                 }
             }
-            if (!ok && ctRegister && CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+            if (!ok && ctRegister) {
                 ok = ctRegister(url, 1 /* kCTFontManagerScopeProcess */, &err);
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "CTFontManagerRegisterFontsForURL(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
@@ -1674,18 +1780,26 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         clock_gettime(CLOCK_MONOTONIC, &time);
         return uint64_t(time.tv_sec) * 1000000000ULL + time.tv_nsec;
     };
+    const uint64_t paintCount = CurrentSession().scenePaints.load(std::memory_order_relaxed);
+    static thread_local void *t_configuredWindow = nullptr;
+    const bool isInitialWindowSetup = (t_configuredWindow != window) || (paintCount == 0);
+    const bool verboseFrameLog = isInitialWindowSetup || (paintCount < 4) || ((paintCount & 63) == 0);
     const auto inspectMark = [&](const char *stage, uint64_t startedNs) {
         const uint64_t now = inspectNow();
         MarkSamplerProgress();
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
-            "scene.%{public}s ns=%{public}llu elapsedMs=%{public}.3f",
-            stage, (unsigned long long)now, (now - startedNs) / 1000000.0);
+        if (verboseFrameLog) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+                "scene.%{public}s ns=%{public}llu elapsedMs=%{public}.3f",
+                stage, (unsigned long long)now, (now - startedNs) / 1000000.0);
+        }
     };
     EnsureFontsInitialized(base);
     // Navigation inspection is opt-in after the first completed tap. Do not
     // swizzle UIKit view lifecycle during initial scene construction.
     if (window && application) InstallGuestSceneEventSource();
-    if (window && application && HasPendingGuestTouch()) {
+    if (window && application && HasPendingGuestTouch() &&
+            (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) ||
+             CurrentSession().sceneEventDispatching)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);
     }
@@ -1713,105 +1827,124 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Added NSMachPort %{public}p to NSRunLoop %{public}p to keep runloop active", port, runLoop);
             }
         }
-
-        if (application && HasPendingGuestTouch()) {
+    }
+    if (window) {
+        static const bool standaloneCaRenderer = [] {
+            const char *v = std::getenv("HM_STANDALONE_CARENDERER");
+            if (v && v[0]) return v[0] != '0';
+            return true;
+        }();
+        const bool useRealCaRenderer =
+            CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire) ||
+            hm_liquidGlassEnabled.load(std::memory_order_acquire) ||
+            standaloneCaRenderer;
+        if (application && HasPendingGuestTouch() &&
+                (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) ||
+                 CurrentSession().sceneEventDispatching)) {
             DispatchPendingTouches(window, application, guest, base);
         }
         uiSnapshot.stage = 8;
-        void *windowContext = callObject(window, "_context");
-        if (!windowContext) windowContext = callObject(window, "context");
-        if (!windowContext) {
-            void *localContext = callObject(getClass("CAContext"), "localContext");
-            if (localContext && lookup(window, "_setContext:")) {
-                callObjects(window, "_setContext:", localContext);
-            } else if (localContext && lookup(window, "setContext:")) {
-                callObjects(window, "setContext:", localContext);
-            }
-        }
         void *rootViewController = callObject(window, "rootViewController");
-        if (uiSnapshot.uiScene) callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
         void *windowScene = callObject(window, "windowScene");
-        if (windowScene) {
-            void *lifecycleMonitor = callObject(windowScene, "_lifecycleMonitor");
-            if (lifecycleMonitor) {
-                // Set _connected = 1 (byte at offset 25)
-                uint8_t one = 1;
-                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 25, &one, 1);
-                // Set _transitioning = 1 (byte at offset 24)
-                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 24, &one, 1);
-                // Set _transitionState = [NSNumber numberWithInteger:0] (pointer at offset 16)
-                void *num0 = callObjects(getClass("NSNumber"), "numberWithInteger:", reinterpret_cast<void *>(0));
-                uint64_t numVal = reinterpret_cast<uint64_t>(num0);
-                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 16, reinterpret_cast<uint8_t *>(&numVal), 8);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Set lifecycleMonitor transitioning to state 0 with num0=%{public}p", num0);
-            }
-            // Fast-path: activate CFPreferences global flag to eliminate 13,000 XPC retries
-            uint8_t one = 1;
-            hm_guest_copy_out(activeGuest, guestBegin + 0x63f262f8ULL, &one, 1);
-
-            // Connect localContext to window and window.layer.
-            // Retain localContext before storing directly into UIWindow's
-            // _boundContext ivar: [CAContext localContext] is autoreleased, and
-            // raw hm_guest_copy_out bypasses ARC, which previously left a
-            // dangling pointer after the autorelease pool drained and caused
-            // -[UIWindow _contextId] to crash on every subsequent sendEvent:.
-            void *existingWinCtx = lookup(window, "_boundContext") ? callObject(window, "_boundContext") : nullptr;
-            if (!existingWinCtx && lookup(window, "_context")) existingWinCtx = callObject(window, "_context");
-            void *localContext = existingWinCtx ? existingWinCtx : callObject(getClass("CAContext"), "localContext");
-            void *winLayer = callObject(window, "layer");
-            if (localContext && winLayer) {
-                callObjects(localContext, "setLayer:", winLayer);
-                if (!existingWinCtx) {
-                    callObject(localContext, "retain");
-                    uint64_t ctxVal = reinterpret_cast<uint64_t>(localContext);
-                    hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(window) + 472, reinterpret_cast<uint8_t *>(&ctxVal), 8);
-                }
-            }
+        if (!windowScene && uiSnapshot.uiScene) {
+            callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
+            windowScene = callObject(window, "windowScene");
         }
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "UIScene activationState=%{public}lu", windowScene ? callCount(windowScene, "activationState") : 0);
-        if (windowScene) {
-            void *sceneContext = callObject(windowScene, "_context");
-            if (!sceneContext) sceneContext = callObject(windowScene, "context");
-            if (!sceneContext) {
+        if (isInitialWindowSetup) {
+            void *windowContext = callObject(window, "_context");
+            if (!windowContext) windowContext = callObject(window, "context");
+            if (!windowContext) {
                 void *localContext = callObject(getClass("CAContext"), "localContext");
-                if (localContext && lookup(windowScene, "_setContext:")) {
-                    callObjects(windowScene, "_setContext:", localContext);
-                } else if (localContext && lookup(windowScene, "setContext:")) {
-                    callObjects(windowScene, "setContext:", localContext);
+                if (localContext && lookup(window, "_setContext:")) {
+                    callObjects(window, "_setContext:", localContext);
+                } else if (localContext && lookup(window, "setContext:")) {
+                    callObjects(window, "setContext:", localContext);
                 }
-                sceneContext = callObject(windowScene, "_context");
-                if (!sceneContext) sceneContext = callObject(windowScene, "context");
+            }
+            if (windowScene) {
+                void *lifecycleMonitor = callObject(windowScene, "_lifecycleMonitor");
+                if (lifecycleMonitor) {
+                    // Set _connected = 1 (byte at offset 25)
+                    uint8_t one = 1;
+                    hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 25, &one, 1);
+                    // Set _transitioning = 1 (byte at offset 24)
+                    hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 24, &one, 1);
+                    // Set _transitionState = [NSNumber numberWithInteger:0] (pointer at offset 16)
+                    void *num0 = callObjects(getClass("NSNumber"), "numberWithInteger:", reinterpret_cast<void *>(0));
+                    uint64_t numVal = reinterpret_cast<uint64_t>(num0);
+                    hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 16, reinterpret_cast<uint8_t *>(&numVal), 8);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Set lifecycleMonitor transitioning to state 0 with num0=%{public}p", num0);
+                }
+                // Fast-path: activate CFPreferences global flag to eliminate 13,000 XPC retries
+                uint8_t one = 1;
+                hm_guest_copy_out(activeGuest, guestBegin + 0x63f262f8ULL, &one, 1);
+
+                // Ensure UIWindow._boundContext is non-nil (retained) so -[UIWindow _contextId]
+                // never crashes on sendEvent:. When GPU CARenderer is active, DO NOT call
+                // [localContext setLayer:winLayer] — CARenderer owns winLayer via its own
+                // internal CAContext, and stealing winLayer back to localContext detaches
+                // CARenderer and freezes rendering after frame 1.
+                void *existingWinCtx = lookup(window, "_boundContext") ? callObject(window, "_boundContext") : nullptr;
+                if (!existingWinCtx && lookup(window, "_context")) existingWinCtx = callObject(window, "_context");
+                void *localContext = existingWinCtx ? existingWinCtx : callObject(getClass("CAContext"), "localContext");
+                void *winLayer = callObject(window, "layer");
+                if (localContext && winLayer) {
+                    if (!useRealCaRenderer && !callObject(winLayer, "context")) {
+                        callObjects(localContext, "setLayer:", winLayer);
+                    }
+                    if (!existingWinCtx) {
+                        callObject(localContext, "retain");
+                        uint64_t ctxVal = reinterpret_cast<uint64_t>(localContext);
+                        hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(window) + 472, reinterpret_cast<uint8_t *>(&ctxVal), 8);
+                    }
+                }
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Window scene context after local attachment: %{public}p", sceneContext);
-        }
-        rootViewController = callObject(window, "rootViewController");
-        if (rootViewController) {
-            const double safeTop = CurrentSession().g_safeTop.load(std::memory_order_acquire);
-            const double safeLeft = CurrentSession().g_safeLeft.load(std::memory_order_acquire);
-            const double safeBottom = CurrentSession().g_safeBottom.load(std::memory_order_acquire);
-            const double safeRight = CurrentSession().g_safeRight.load(std::memory_order_acquire);
-            struct Insets { double top, left, bottom, right; };
-            Insets winSafe {};
-            if (lookup(window, "safeAreaInsets")) {
-                using GetInsets = Insets (*)(void *, void *);
-                winSafe = reinterpret_cast<GetInsets>(lookup(window, "safeAreaInsets"))(window, selector("safeAreaInsets"));
-            }
-            const double addTop = std::max(0.0, safeTop - winSafe.top);
-            const double addLeft = std::max(0.0, safeLeft - winSafe.left);
-            const double addBottom = std::max(0.0, safeBottom - winSafe.bottom);
-            const double addRight = std::max(0.0, safeRight - winSafe.right);
-            const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
-            if (setInsetsImp && (addTop > 0 || addBottom > 0 || addLeft > 0 || addRight > 0 || winSafe.top > 0 || winSafe.bottom > 0)) {
-                using SetInsets = void (*)(void *, void *, double, double, double, double);
-                reinterpret_cast<SetInsets>(setInsetsImp)(rootViewController,
-                    selector("setAdditionalSafeAreaInsets:"), addTop, addLeft, addBottom, addRight);
+                "UIScene activationState=%{public}lu", windowScene ? callCount(windowScene, "activationState") : 0);
+            if (windowScene) {
+                void *sceneContext = callObject(windowScene, "_context");
+                if (!sceneContext) sceneContext = callObject(windowScene, "context");
+                if (!sceneContext) {
+                    void *localContext = callObject(getClass("CAContext"), "localContext");
+                    if (localContext && lookup(windowScene, "_setContext:")) {
+                        callObjects(windowScene, "_setContext:", localContext);
+                    } else if (localContext && lookup(windowScene, "setContext:")) {
+                        callObjects(windowScene, "setContext:", localContext);
+                    }
+                    sceneContext = callObject(windowScene, "_context");
+                    if (!sceneContext) sceneContext = callObject(windowScene, "context");
+                }
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Applied guest safe area: win=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f) additional=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f)",
-                    winSafe.top, winSafe.bottom, winSafe.left, winSafe.right,
-                    addTop, addBottom, addLeft, addRight);
+                    "Window scene context after local attachment: %{public}p", sceneContext);
             }
+            rootViewController = callObject(window, "rootViewController");
+            if (rootViewController) {
+                const double safeTop = CurrentSession().g_safeTop.load(std::memory_order_acquire);
+                const double safeLeft = CurrentSession().g_safeLeft.load(std::memory_order_acquire);
+                const double safeBottom = CurrentSession().g_safeBottom.load(std::memory_order_acquire);
+                const double safeRight = CurrentSession().g_safeRight.load(std::memory_order_acquire);
+                struct Insets { double top, left, bottom, right; };
+                Insets winSafe {};
+                if (lookup(window, "safeAreaInsets")) {
+                    using GetInsets = Insets (*)(void *, void *);
+                    winSafe = reinterpret_cast<GetInsets>(lookup(window, "safeAreaInsets"))(window, selector("safeAreaInsets"));
+                }
+                const double addTop = std::max(0.0, safeTop - winSafe.top);
+                const double addLeft = std::max(0.0, safeLeft - winSafe.left);
+                const double addBottom = std::max(0.0, safeBottom - winSafe.bottom);
+                const double addRight = std::max(0.0, safeRight - winSafe.right);
+                const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
+                if (setInsetsImp && (addTop > 0 || addBottom > 0 || addLeft > 0 || addRight > 0 || winSafe.top > 0 || winSafe.bottom > 0)) {
+                    using SetInsets = void (*)(void *, void *, double, double, double, double);
+                    reinterpret_cast<SetInsets>(setInsetsImp)(rootViewController,
+                        selector("setAdditionalSafeAreaInsets:"), addTop, addLeft, addBottom, addRight);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Applied guest safe area: win=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f) additional=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f)",
+                        winSafe.top, winSafe.bottom, winSafe.left, winSafe.right,
+                        addTop, addBottom, addLeft, addRight);
+                }
+            }
+            t_configuredWindow = window;
         }
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
         // Keep CARenderer and CAContext attached to window.layer (UIWindowLayer)
@@ -1829,9 +1962,11 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         uiSnapshot.layer = reinterpret_cast<uint64_t>(layer);
         uiSnapshot.sublayers = reinterpret_cast<uint64_t>(sublayers);
         uiSnapshot.sublayerCount = sublayers ? callCount(sublayers, "count") : 0;
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Window details: rootVC=%{public}p rootView=%{public}p layer=%{public}p sublayers=%{public}lu is_attached=%{public}d",
-            rootViewController, rootView, layer, uiSnapshot.sublayerCount, hm_harmony_surface_is_attached() ? 1 : 0);
+        if (verboseFrameLog) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Window details: rootVC=%{public}p rootView=%{public}p layer=%{public}p sublayers=%{public}lu is_attached=%{public}d",
+                rootViewController, rootView, layer, uiSnapshot.sublayerCount, hm_harmony_surface_is_attached() ? 1 : 0);
+        }
         struct SceneRect { double x, y, w, h; };
         auto readRect = [&](void *object, const char *name) {
             SceneRect result {};
@@ -1878,43 +2013,83 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         }
         auto assigned = readRect(screen, "bounds");
         const uint64_t inspectContentStartedNs = inspectNow();
+        double resolvedDisplayScale = 0.0;
         {
             uint32_t pixelWidth = 0, pixelHeight = 0;
             if (hm_harmony_surface_get_geometry(&pixelWidth, &pixelHeight) && pixelWidth && pixelHeight) {
-                const float scale = hm_process_display_scale(activeProcess ? activeProcess : CurrentSession().g_activeProcess);
-                if (scale > 0) assigned = {0, 0, pixelWidth / scale, pixelHeight / scale};
+                const double scale = ResolveGuestDisplayScale(
+                    activeProcess ? activeProcess : CurrentSession().g_activeProcess, pixelWidth);
+                if (scale > 0.0) {
+                    resolvedDisplayScale = scale;
+                    assigned = {0, 0, double(pixelWidth) / scale, double(pixelHeight) / scale};
+                }
             }
         }
         if (assigned.w > 0 && assigned.h > 0) {
-            writeRect(window, "setFrame:", assigned);
-            writeRect(window, "setBounds:", assigned);
-            writeRect(rootView, "setFrame:", assigned);
-            writeRect(rootView, "setBounds:", assigned);
-            writeRect(layer, "setFrame:", assigned);
-            writeRect(layer, "setBounds:", assigned);
-            if (rootViewLayer && rootViewLayer != layer) {
-                writeRect(rootViewLayer, "setFrame:", assigned);
-                writeRect(rootViewLayer, "setBounds:", assigned);
+            const auto curWinBounds = readRect(window, "bounds");
+            const bool winMatches = std::abs(curWinBounds.w - assigned.w) < 0.5 &&
+                                    std::abs(curWinBounds.h - assigned.h) < 0.5;
+            if (!winMatches) {
+                writeRect(window, "setFrame:", assigned);
+                writeRect(window, "setBounds:", assigned);
+                writeRect(layer, "setFrame:", assigned);
+                writeRect(layer, "setBounds:", assigned);
+            }
+            if ((isInitialWindowSetup || !winMatches) && resolvedDisplayScale > 1.05) {
+                using GetDoubleFn = double (*)(void *, void *);
+                using SetDoubleFn = void (*)(void *, void *, double);
+                auto ensureScale = [&](void *obj, const char *getter, const char *setter) {
+                    if (!obj) return;
+                    void *getImp = lookup(obj, getter);
+                    void *setImp = lookup(obj, setter);
+                    if (!setImp) return;
+                    const double cur = getImp
+                        ? reinterpret_cast<GetDoubleFn>(getImp)(obj, selector(getter))
+                        : 1.0;
+                    if (!std::isfinite(cur) || cur < resolvedDisplayScale - 0.1) {
+                        reinterpret_cast<SetDoubleFn>(setImp)(obj, selector(setter), resolvedDisplayScale);
+                    }
+                };
+                ensureScale(window, "contentScaleFactor", "setContentScaleFactor:");
+                ensureScale(layer, "contentsScale", "setContentsScale:");
+                if (rootView) ensureScale(rootView, "contentScaleFactor", "setContentScaleFactor:");
+                if (rootViewLayer && rootViewLayer != layer) {
+                    ensureScale(rootViewLayer, "contentsScale", "setContentsScale:");
+                }
+            }
+            if (rootView) {
+                const auto curViewBounds = readRect(rootView, "bounds");
+                const bool viewEmpty = curViewBounds.w < 1.0 || curViewBounds.h < 1.0;
+                if (!winMatches || viewEmpty) {
+                    writeRect(rootView, "setFrame:", assigned);
+                    writeRect(rootView, "setBounds:", assigned);
+                    if (rootViewLayer && rootViewLayer != layer) {
+                        writeRect(rootViewLayer, "setFrame:", assigned);
+                        writeRect(rootViewLayer, "setBounds:", assigned);
+                    }
+                }
             }
         }
         const auto windowBounds = readRect(window, "bounds");
-        const auto viewBounds = readRect(rootView, "bounds");
-        const auto viewFrame = readRect(rootView, "frame");
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Assigned window geometry: %{public}f,%{public}f %{public}fx%{public}f",
-            assigned.x, assigned.y, assigned.w, assigned.h);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Window/view geometry: window=%{public}f,%{public}f %{public}fx%{public}f viewBounds=%{public}f,%{public}f %{public}fx%{public}f viewFrame=%{public}f,%{public}f %{public}fx%{public}f",
-            windowBounds.x, windowBounds.y, windowBounds.w, windowBounds.h,
-            viewBounds.x, viewBounds.y, viewBounds.w, viewBounds.h,
-            viewFrame.x, viewFrame.y, viewFrame.w, viewFrame.h);
         const char *rootVCName = rootViewController ? getClassName(getObjectClass(rootViewController)) : nullptr;
-        const char *rootViewName = rootView ? getClassName(getObjectClass(rootView)) : nullptr;
-        const char *windowSceneName = windowScene ? getClassName(getObjectClass(windowScene)) : nullptr;
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Window classes: rootVC=%{public}s rootView=%{public}s windowScene=%{public}s hidden=%{public}lu",
-            rootVCName ? rootVCName : "null", rootViewName ? rootViewName : "null",
-            windowSceneName ? windowSceneName : "null", window ? callCount(window, "isHidden") : 0);
+        if (verboseFrameLog) {
+            const auto viewBounds = readRect(rootView, "bounds");
+            const auto viewFrame = readRect(rootView, "frame");
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Assigned window geometry: %{public}f,%{public}f %{public}fx%{public}f",
+                assigned.x, assigned.y, assigned.w, assigned.h);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Window/view geometry: window=%{public}f,%{public}f %{public}fx%{public}f viewBounds=%{public}f,%{public}f %{public}fx%{public}f viewFrame=%{public}f,%{public}f %{public}fx%{public}f",
+                windowBounds.x, windowBounds.y, windowBounds.w, windowBounds.h,
+                viewBounds.x, viewBounds.y, viewBounds.w, viewBounds.h,
+                viewFrame.x, viewFrame.y, viewFrame.w, viewFrame.h);
+            const char *rootViewName = rootView ? getClassName(getObjectClass(rootView)) : nullptr;
+            const char *windowSceneName = windowScene ? getClassName(getObjectClass(windowScene)) : nullptr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Window classes: rootVC=%{public}s rootView=%{public}s windowScene=%{public}s hidden=%{public}lu",
+                rootVCName ? rootVCName : "null", rootViewName ? rootViewName : "null",
+                windowSceneName ? windowSceneName : "null", window ? callCount(window, "isHidden") : 0);
+        }
         if (window && !callCount(window, "isKeyWindow") && lookup(window, "makeKeyWindow")) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Making visible window key (single attempt)");
@@ -1947,7 +2122,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 activeProbe = savedProbe;
             }
         }
-        {
+        if (verboseFrameLog) {
             void *contents = layer ? callObject(layer, "contents") : nullptr;
             void *layerBackground = layer ? callObject(layer, "backgroundColor") : nullptr;
             void *viewBackground = rootView ? callObject(rootView, "backgroundColor") : nullptr;
@@ -1978,30 +2153,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             auto &hostingMethodsDumped = CurrentSession().hostingMethodsDumped;
             if (!hostingMethodsDumped) {
                 hostingMethodsDumped = true;
-                using CopyMethods = void **(*)(void *, unsigned *);
-                using MethodName = void *(*)(void *);
-                const auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
-                const auto methodName = reinterpret_cast<MethodName>(GuestObjcRuntimeSymbol("_method_getName"));
-                const auto freeMethods = reinterpret_cast<void (*)(void *)>(GuestObjcRuntimeSymbol("_free"));
-                void *hostingView = nullptr;
-                void *hostingVC = nullptr;
-                if (rootView) {
-                    void *subs = callObject(rootView, "subviews");
-                    if (subs && callCount(subs, "count") > 0) {
-                        hostingView = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
-                    }
-                }
-                if (rootViewController) {
-                    void *kids = callObject(rootViewController, "childViewControllers");
-                    if (kids && callCount(kids, "count") > 0) {
-                        hostingVC = callObjects(kids, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
-                    }
-                }
-                (void)copyMethods;
-                (void)methodName;
-                (void)freeMethods;
-                (void)hostingView;
-                (void)hostingVC;
                 void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_SwiftUILayerDelegate class=%{public}p", swiftUIDelClass);
                 if (swiftUIDelClass) {
@@ -2359,27 +2510,29 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             // The first local snapshot must see the layout produced by the
             // real hosting view, including UIKit children created on demand.
             callObject(rootView, "layoutIfNeeded");
-            void *subviews = callObject(rootView, "subviews");
-            if (subviews) {
-                size_t subCount = callCount(subviews, "count");
-                for (size_t i = 0; i < subCount; ++i) {
-                    void *sv = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
-                    if (sv) {
-                        void *imgViewClass = getClass("UIImageView");
-                        if (imgViewClass && callObjects(sv, "isKindOfClass:", imgViewClass)) {
-                            void *curImg = callObject(sv, "image");
-                            void *svLayer = callObject(sv, "layer");
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "UIImageView %{public}p: image=%{public}p layer=%{public}p", sv, curImg, svLayer);
-                            if (!curImg && fixtureUiImg) {
-                                callObjects(sv, "setImage:", fixtureUiImg);
+            if (fixtureUiImg || fixtureCgImg) {
+                void *subviews = callObject(rootView, "subviews");
+                if (subviews) {
+                    size_t subCount = callCount(subviews, "count");
+                    for (size_t i = 0; i < subCount; ++i) {
+                        void *sv = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                        if (sv) {
+                            void *imgViewClass = getClass("UIImageView");
+                            if (imgViewClass && callObjects(sv, "isKindOfClass:", imgViewClass)) {
+                                void *curImg = callObject(sv, "image");
+                                void *svLayer = callObject(sv, "layer");
                                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                    "Assigned pre-decoded UIImage %{public}p to UIImageView %{public}p", fixtureUiImg, sv);
-                            }
-                            if (fixtureCgImg && svLayer && !callObject(svLayer, "contents")) {
-                                callObjects(svLayer, "setContents:", fixtureCgImg);
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                    "Assigned CGImage %{public}p to UIImageView layer %{public}p", fixtureCgImg, svLayer);
+                                    "UIImageView %{public}p: image=%{public}p layer=%{public}p", sv, curImg, svLayer);
+                                if (!curImg && fixtureUiImg) {
+                                    callObjects(sv, "setImage:", fixtureUiImg);
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Assigned pre-decoded UIImage %{public}p to UIImageView %{public}p", fixtureUiImg, sv);
+                                }
+                                if (fixtureCgImg && svLayer && !callObject(svLayer, "contents")) {
+                                    callObjects(svLayer, "setContents:", fixtureCgImg);
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Assigned CGImage %{public}p to UIImageView layer %{public}p", fixtureCgImg, svLayer);
+                                }
                             }
                         }
                     }
@@ -2391,61 +2544,34 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             uint32_t width = 0;
             uint32_t height = 0;
             bool gotGeom = hm_harmony_surface_get_geometry(&width, &height);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Surface geometry: got=%{public}d w=%{public}u h=%{public}u", gotGeom ? 1 : 0, width, height);
+            if (verboseFrameLog) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Surface geometry: got=%{public}d w=%{public}u h=%{public}u", gotGeom ? 1 : 0, width, height);
+            }
             if (gotGeom && width > 0 && height > 0) {
                 using Dlsym = void *(*)(void *, const char *);
-                const auto cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
                 using CreateColorSpace = void *(*)();
                 using ReleaseColorSpace = void (*)(void *);
                 using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
                 using ReleaseContext = void (*)(void *);
 
-                const auto createColorSpace = cgDlsym ? reinterpret_cast<CreateColorSpace>(
-                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceCreateDeviceRGB")) : nullptr;
-                const auto releaseColorSpace = cgDlsym ? reinterpret_cast<ReleaseColorSpace>(
-                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorSpaceRelease")) : nullptr;
-                const auto createBitmapCtx = cgDlsym ? reinterpret_cast<CreateBitmapContext>(
-                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextCreate")) : nullptr;
-                const auto releaseCtx = cgDlsym ? reinterpret_cast<ReleaseContext>(
-                    cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextRelease")) : nullptr;
+                CreateColorSpace createColorSpace = nullptr;
+                ReleaseColorSpace releaseColorSpace = nullptr;
+                CreateBitmapContext createBitmapCtx = nullptr;
+                ReleaseContext releaseCtx = nullptr;
+                Dlsym cgDlsym = nullptr;
 
-                std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
-                void *colorSpace = createColorSpace ? createColorSpace() : nullptr;
-                void *ctx = (colorSpace && createBitmapCtx) ? createBitmapCtx(
-                    pixels.data(), width, height, 8, width * 4, colorSpace, 0x4001) : nullptr;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "BitmapCtx: cs=%{public}p ctx=%{public}p", colorSpace, ctx);
-                if (ctx) {
-                    auto &bitmapFormatProbeDone = CurrentSession().bitmapFormatProbeDone;
-                    if (!bitmapFormatProbeDone) {
-                        bitmapFormatProbeDone = true;
-                        using FillColor = void (*)(void *, double, double, double, double);
-                        using FillRect = void (*)(void *, double, double, double, double);
-                        const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
-                        const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
-                        for (uint32_t info : {0x2000U, 0x2001U, 0x2002U, 0x2003U, 0x4001U, 0x4002U}) {
-                            uint32_t probe[4] {};
-                            void *probeCtx = createBitmapCtx(probe, 2, 2, 8, 8, colorSpace, info);
-                            if (probeCtx && setFill && fillRect) {
-                                setFill(probeCtx, 1, 0, 0, 1);
-                                fillRect(probeCtx, 0, 0, 2, 2);
-                            }
-                            const auto *bytes = reinterpret_cast<const uint8_t *>(probe);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "Bitmap format probe 0x%{public}x: ctx=%{public}p BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
-                                info, probeCtx, bytes[0], bytes[1], bytes[2], bytes[3]);
-                            if (probeCtx && releaseCtx) releaseCtx(probeCtx);
-                        }
-                    }
-                    inspectMark("snapshotContext", inspectContentStartedNs);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling renderInContext on layer %{public}p", layer);
-                    sigjmp_buf renderJump;
-                    auto *prevProbe = activeProbe;
-                    if (sigsetjmp(renderJump, 1) == 0) {
-                        activeProbe = &renderJump;
-                        char renderError[512] {};
-                        void *sceneContext = windowScene ? callObject(windowScene, "_context") : nullptr;
+                void *volatile colorSpace = nullptr;
+                void *volatile ctx = nullptr;
+                void *renderLayer = windowLayer ? windowLayer : rootViewLayer;
+                sigjmp_buf renderJump;
+                auto *prevProbe = activeProbe;
+                if (sigsetjmp(renderJump, 1) == 0) {
+                    activeProbe = &renderJump;
+                    char renderError[512] {};
+                    void *sceneContext = nullptr;
+                    if (!useRealCaRenderer) {
+                        sceneContext = windowScene ? callObject(windowScene, "_context") : nullptr;
                         if (!sceneContext && windowScene) sceneContext = callObject(windowScene, "context");
                         void *fbsObject = reinterpret_cast<void *>(uiSnapshot.fbsScene);
                         if (!sceneContext && fbsObject) sceneContext = callObject(fbsObject, "context");
@@ -2455,16 +2581,26 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                 sceneContext = callObject(contexts, "anyObject");
                             }
                         }
+                        if (!sceneContext && renderLayer) sceneContext = callObject(renderLayer, "context");
+                        if (!sceneContext && renderLayer) sceneContext = callObject(renderLayer, "_context");
                         if (!sceneContext) {
                             void *allContexts = callObject(getClass("CAContext"), "allContexts");
                             const auto contextCount = allContexts ? callCount(allContexts, "count") : 0;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "CAContext allContexts count=%{public}lu", contextCount);
+                            void *fallbackContext = nullptr;
                             for (uint32_t index = 0; index < contextCount && !sceneContext; ++index) {
                                 void *candidate = callObjects(allContexts, "objectAtIndex:",
                                     reinterpret_cast<void *>(static_cast<uintptr_t>(index)));
-                                if (candidate && callObject(candidate, "layer")) sceneContext = candidate;
+                                if (!candidate) continue;
+                                void *candLayer = callObject(candidate, "layer");
+                                if (candLayer && candLayer == renderLayer) sceneContext = candidate;
+                                else if (candLayer && !fallbackContext) fallbackContext = candidate;
                             }
+                            if (!sceneContext) sceneContext = fallbackContext;
+                        }
+                        if (!sceneContext) {
+                            sceneContext = callObject(getClass("CAContext"), "localContext");
                         }
                         if (!sceneContext) {
                             const uint32_t clientPort = hm_process_core_animation_port(activeProcess);
@@ -2472,165 +2608,240 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                 callObjects(getClass("CAContext"), "setClientPort:",
                                     reinterpret_cast<void *>(static_cast<uintptr_t>(clientPort)));
                             }
-                            void *remoteImplementation = lookup(getClass("CAContext"), "remoteContextWithOptions:");
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "remoteContextWithOptions implementation=cache+0x%{public}llx",
-                                remoteImplementation ? (unsigned long long)(hm_pac_strip_instruction(
-                                    reinterpret_cast<uint64_t>(remoteImplementation)) - guestBegin) : 0ULL);
-                            void *initRemoteImplementation = getImplementation(getClass("CAContext"),
-                                selector("initRemoteWithOptions:"));
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "initRemoteWithOptions implementation=cache+0x%{public}llx",
-                                initRemoteImplementation ? (unsigned long long)(hm_pac_strip_instruction(
-                                    reinterpret_cast<uint64_t>(initRemoteImplementation)) - guestBegin) : 0ULL);
-                            void *initImplementation = getImplementation(getClass("CAContext"),
-                                selector("initWithOptions:localContext:"));
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "initWithOptions:localContext implementation=cache+0x%{public}llx",
-                                initImplementation ? (unsigned long long)(hm_pac_strip_instruction(
-                                    reinterpret_cast<uint64_t>(initImplementation)) - guestBegin) : 0ULL);
                             void *options = callObject(getClass("NSDictionary"), "dictionary");
                             sceneContext = callObjects(getClass("CAContext"), "remoteContextWithOptions:", options);
                         }
-                        if (!sceneContext) {
-                            sceneContext = callObject(getClass("CAContext"), "localContext");
-                            if (sceneContext) callObjects(sceneContext, "setLayer:", layer);
+                        if (sceneContext && renderLayer && callObject(sceneContext, "layer") != renderLayer) {
+                            callObjects(sceneContext, "setLayer:", renderLayer);
                         }
-                        if (layer) {
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== RootView Layer Tree immediately before CARenderer ===");
+                    }
+                    if (renderLayer && verboseFrameLog) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== RootView Layer Tree immediately before CARenderer ===");
 #ifdef HM_SCENE_STARTUP_DIAGNOSTICS
-                        dumpLayers(layer, 0);
+                        dumpLayers(renderLayer, 0);
 #endif
-                        }
-                        inspectMark("renderBegin", inspectContentStartedNs);
-                        InstallExceptionObserver();
-                        const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
-                            windowBounds.w, windowBounds.h, pixels.data(), pixels.size(), renderError, sizeof(renderError));
-                        // Keep ObserveSceneException installed after CARenderer so app/background
-                        // thread NSExceptions are still captured in HarmoniosException logs.
-                        inspectMark("renderEnd", inspectContentStartedNs);
-                        const size_t centerIdx = (static_cast<size_t>(240) * width + 160) * 4;
-                        if (centerIdx + 3 < pixels.size()) {
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "Center pixel (160, 240) BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
-                                pixels[centerIdx], pixels[centerIdx + 1], pixels[centerIdx + 2], pixels[centerIdx + 3]);
-                        }
-                        uint64_t redDomCount = 0;
-                        for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
-                            if (pixels[i + 3] >= 200 && pixels[i + 2] >= 200 && pixels[i + 1] <= 120 && pixels[i] <= 120) {
-                                redDomCount++;
-                            }
-                        }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "CARenderer red-dominant pixels count: %{public}llu",
-                            (unsigned long long)redDomCount);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "Scene context for real render: %{public}p", sceneContext);
-                        bool visible = false;
-                        if (realResult == 0) {
-                            for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
-                                if (pixels[index + 3] && (pixels[index] || pixels[index + 1] || pixels[index + 2])) {
-                                    visible = true;
-                                    break;
+                    }
+                    static const bool vkSwapchainEnabled = [] {
+                        if (const char *flag = std::getenv("HM_CA_VK_SWAPCHAIN"); flag && flag[0])
+                            return flag[0] != '0';
+                        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-vk-swapchain", "r");
+                        if (!file) return true;
+                        int value = 1;
+                        const bool parsed = std::fscanf(file, "%d", &value) == 1;
+                        std::fclose(file);
+                        return parsed ? value != 0 : true;
+                    }();
+                    inspectMark("renderBegin", inspectContentStartedNs);
+                    InstallExceptionObserver();
+                    const bool useDirectVkPresent =
+                        useRealCaRenderer && vkSwapchainEnabled && hm_harmony_surface_is_visible();
+                    int realResult = -1;
+                    bool alreadyPresentedToSwapchain = false;
+                    if (useRealCaRenderer) {
+                        static std::atomic<bool> s_axWarmed {false};
+                        if (!s_axWarmed.exchange(true, std::memory_order_acq_rel)) {
+                            cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                            using AxFn = unsigned char (*)();
+                            if (cgDlsym) {
+                                if (auto axFn = reinterpret_cast<AxFn>(cgDlsym(
+                                        reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+                                        "_AXSPhotosensitiveMitigationEnabled"))) {
+                                    sigjmp_buf axJump;
+                                    auto *savedAxProbe = activeProbe;
+                                    if (sigsetjmp(axJump, 1) == 0) {
+                                        activeProbe = &axJump;
+                                        (void)axFn();
+                                    }
+                                    activeProbe = savedAxProbe;
                                 }
                             }
                         }
-                        bool convertSnapshot = false;
-                        if (realResult == 0 && visible) {
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "real CARenderer/Metal layer render returned visible pixels");
+                        sigjmp_buf caJump;
+                        auto *savedCaProbe = activeProbe;
+                        if (sigsetjmp(caJump, 1) == 0) {
+                            activeProbe = &caJump;
+                            if (useDirectVkPresent) {
+                                realResult = hm_ca_renderer_render_layer_to_swapchain(
+                                    renderLayer, sceneContext, width, height,
+                                    windowBounds.w, windowBounds.h,
+                                    &hm_harmony_surface_present_vk_texture,
+                                    renderError, sizeof(renderError));
+                                alreadyPresentedToSwapchain = (realResult == 0);
+                            } else {
+                                realResult = hm_ca_renderer_render_layer(renderLayer, sceneContext, width, height,
+                                    windowBounds.w, windowBounds.h, nullptr, 0, renderError, sizeof(renderError));
+                            }
                         } else {
-                            convertSnapshot = true;
+                            hm_ca_renderer_abort_current_frame();
+                            realResult = -1;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                                "CARenderer faulted during render; falling back to renderInContext:");
+                        }
+                        activeProbe = savedCaProbe;
+                    }
+                    // Keep ObserveSceneException installed after CARenderer so app/background
+                    // thread NSExceptions are still captured in HarmoniosException logs.
+                    inspectMark("renderEnd", inspectContentStartedNs);
+                    if (verboseFrameLog || realResult != 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Scene context for real render: %{public}p result=%{public}d err=%{public}s",
+                            sceneContext, realResult, renderError);
+                    }
+
+                    HmRenderSurfaceResult pres {false, "unpresented"};
+                    bool usedSnapshotFallback = false;
+                    bool needCpuSnapshot = true;
+                    if (realResult == 0 || (useDirectVkPresent && realResult == 2)) {
+                        inspectMark("presentBegin", inspectContentStartedNs);
+                        if (alreadyPresentedToSwapchain) {
+                            pres = {true, "vk-swapchain-presented"};
+                            needCpuSnapshot = false;
+                        } else if (realResult == 0 && vkSwapchainEnabled && hm_harmony_surface_is_visible() &&
+                                hm_ca_renderer_present_current_target_to_swapchain(
+                                    width, height, &hm_harmony_surface_present_vk_texture)) {
+                            pres = {true, "vk-swapchain-presented"};
+                            needCpuSnapshot = false;
+                        } else {
+                            std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+                            int readbackRc = hm_ca_renderer_readback_texture(
+                                nullptr, pixels.data(), pixels.size(), width, height);
+                            if (readbackRc != 0) {
+                                static std::atomic<uint32_t> s_rbRetryLogs {0};
+                                const uint32_t n = s_rbRetryLogs.fetch_add(1, std::memory_order_relaxed);
+                                if (n < 8 || (n % 120) == 0) {
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+                                        "CARenderer readback failed rc=%{public}d %{public}ux%{public}u; retrying render into Shared target",
+                                        readbackRc, width, height);
+                                }
+                                readbackRc = hm_ca_renderer_render_layer(renderLayer, sceneContext, width, height,
+                                    windowBounds.w, windowBounds.h, pixels.data(), pixels.size(),
+                                    renderError, sizeof(renderError));
+                            }
+                            if (readbackRc == 0) {
+                                pres = hm_harmony_surface_present_layer_snapshot(
+                                    pixels.data(), pixels.size(), width, height, width * 4);
+                                needCpuSnapshot = false;
+                            } else {
+                                static std::atomic<uint32_t> s_rbFallbackLogs {0};
+                                const uint32_t n = s_rbFallbackLogs.fetch_add(1, std::memory_order_relaxed);
+                                if (n < 8 || (n % 120) == 0) {
+                                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCARenderer",
+                                        "CARenderer readback retry failed rc=%{public}d err=%{public}s; falling back to renderInContext:",
+                                        readbackRc, renderError);
+                                }
+                            }
+                        }
+                        if (!needCpuSnapshot) {
+                            inspectMark("present", inspectContentStartedNs);
+                        }
+                    }
+                    if (needCpuSnapshot) {
+                        usedSnapshotFallback = true;
+                        if (!cgDlsym) cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                        if (cgDlsym) {
+                            void *rtldDef = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+                            createColorSpace = reinterpret_cast<CreateColorSpace>(cgDlsym(rtldDef, "CGColorSpaceCreateDeviceRGB"));
+                            releaseColorSpace = reinterpret_cast<ReleaseColorSpace>(cgDlsym(rtldDef, "CGColorSpaceRelease"));
+                            createBitmapCtx = reinterpret_cast<CreateBitmapContext>(cgDlsym(rtldDef, "CGBitmapContextCreate"));
+                            releaseCtx = reinterpret_cast<ReleaseContext>(cgDlsym(rtldDef, "CGContextRelease"));
+                        }
+                        std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 255);
+                        void *localCS = createColorSpace ? createColorSpace() : nullptr;
+                        colorSpace = localCS;
+                        void *localCtx = (localCS && createBitmapCtx) ? createBitmapCtx(
+                            pixels.data(), width, height, 8, width * 4, localCS, 0x4001) : nullptr;
+                        ctx = localCtx;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "BitmapCtx: cs=%{public}p ctx=%{public}p", localCS, localCtx);
+                        if (localCtx) {
+                            auto &bitmapFormatProbeDone = CurrentSession().bitmapFormatProbeDone;
+                            if (!bitmapFormatProbeDone) {
+                                bitmapFormatProbeDone = true;
+                                using FillColor = void (*)(void *, double, double, double, double);
+                                using FillRect = void (*)(void *, double, double, double, double);
+                                const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
+                                const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                                for (uint32_t info : {0x2000U, 0x2001U, 0x2002U, 0x2003U, 0x4001U, 0x4002U}) {
+                                    uint32_t probe[4] {};
+                                    void *probeCtx = createBitmapCtx(probe, 2, 2, 8, 8, localCS, info);
+                                    if (probeCtx && setFill && fillRect) {
+                                        setFill(probeCtx, 1, 0, 0, 1);
+                                        fillRect(probeCtx, 0, 0, 2, 2);
+                                    }
+                                    const auto *bytes = reinterpret_cast<const uint8_t *>(probe);
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Bitmap format probe 0x%{public}x: ctx=%{public}p BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
+                                        info, probeCtx, bytes[0], bytes[1], bytes[2], bytes[3]);
+                                    if (probeCtx && releaseCtx) releaseCtx(probeCtx);
+                                }
+                            }
+                            inspectMark("snapshotContext", inspectContentStartedNs);
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                                 "rendering view hierarchy via renderInContext: width=%{public}u height=%{public}u", width, height);
-                            std::fill(pixels.begin(), pixels.end(), 255);
                             double scaleX = 1, scaleY = 1;
                             if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h, &scaleX, &scaleY)) {
                                 using ScaleContext = void (*)(void *, double, double);
                                 const auto scale = cgDlsym ? reinterpret_cast<ScaleContext>(
                                     cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextScaleCTM")) : nullptr;
                                 if (scale) {
-                                    scale(ctx, scaleX, scaleY);
+                                    scale(localCtx, scaleX, scaleY);
                                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                         "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
                                 }
                             }
-                            callObjects(rootViewLayer ? rootViewLayer : layer, "renderInContext:", ctx);
-                        }
-                        if (convertSnapshot) {
+                            callObjects(renderLayer ? renderLayer : rootViewLayer, "renderInContext:", localCtx);
                             const bool converted = hm_rgba_to_bgra_bottom_up(
                                 pixels.data(), pixels.size(), width, height, width * 4);
                             OH_LOG_Print(LOG_APP, converted ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosScene",
                                 "Quartz RGBA to top-left BGRA conversion=%{public}d", converted ? 1 : 0);
+                            inspectMark("render", inspectContentStartedNs);
+                            if (releaseCtx) { releaseCtx(localCtx); ctx = nullptr; }
+                            if (localCS && releaseColorSpace) { releaseColorSpace(localCS); colorSpace = nullptr; }
+                            inspectMark("convert", inspectContentStartedNs);
+                            inspectMark("presentBegin", inspectContentStartedNs);
+                            pres = hm_harmony_surface_present_layer_snapshot(
+                                pixels.data(), pixels.size(), width, height, width * 4);
+                            inspectMark("present", inspectContentStartedNs);
+                        } else if (localCS && releaseColorSpace) {
+                            releaseColorSpace(localCS);
+                            colorSpace = nullptr;
                         }
-                        activeProbe = prevProbe;
-                        inspectMark("render", inspectContentStartedNs);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "layer snapshot completed");
-                        for (uint32_t y : {0U, height / 4, height / 2, height * 3 / 4, height - 1}) {
-                            for (uint32_t x : {0U, width / 4, width / 2, width * 3 / 4}) {
-                                const size_t at = (static_cast<size_t>(y) * width + x) * 4;
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                    "Snapshot pixel (%{public}u,%{public}u): BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
-                                    x, y, pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]);
-                            }
-                        }
-                        if (releaseCtx) releaseCtx(ctx);
-                        if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
-                        inspectMark("convert", inspectContentStartedNs);
-                        inspectMark("presentBegin", inspectContentStartedNs);
-                        HmRenderSurfaceResult pres {false, "unpresented"};
-                        static const bool vkSwapchainEnabled = [] {
-                            if (const char *flag = std::getenv("HM_CA_VK_SWAPCHAIN"); flag && flag[0])
-                                return flag[0] != '0';
-                            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-vk-swapchain", "r");
-                            if (!file) return true;
-                            int value = 1;
-                            const bool parsed = std::fscanf(file, "%d", &value) == 1;
-                            std::fclose(file);
-                            return parsed ? value != 0 : true;
-                        }();
-                        if (!convertSnapshot && realResult == 0 && visible && vkSwapchainEnabled &&
-                                hm_harmony_surface_is_visible() &&
-                                hm_ca_renderer_present_current_target_to_swapchain(
-                                    width, height, &hm_harmony_surface_present_vk_texture)) {
-                            pres = {true, "vk-swapchain-presented"};
-                        } else {
-                            pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
-                        }
-                        inspectMark("present", inspectContentStartedNs);
+                    }
+                    activeProbe = prevProbe;
+                    if (verboseFrameLog || !pres.success) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "hm_harmony_surface_present_bgra returned: success=%{public}d status=%{public}s",
                             pres.success ? 1 : 0, pres.status ? pres.status : "null");
-                        // The snapshot fallback rasterizes the layer tree while
-                        // SwiftUI is still installing glyph bitmaps and their
-                        // tints. Measured on device: the accepted first frame
-                        // can carry 180-degree-rotated letterforms and
-                        // channel-swapped colours, and because the scene then
-                        // goes idle that frame is never replaced. Ask for
-                        // follow-up paints so the settled tree overwrites it.
-                        if (pres.success && convertSnapshot &&
-                                CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0) {
-                            CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
-                            hm_frame_schedule_arm_settle(CurrentSession().frameSchedule);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
-                                (unsigned long long)CurrentSession().logicalPid);
-                        }
-                        if (pres.success) {
-                            CurrentSession().scenePaints.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    } else {
-                        activeProbe = prevProbe;
-                        if (releaseCtx) releaseCtx(ctx);
-                        if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
-                        // A partial tree is diagnostic evidence of a render fault,
-                        // never a valid SwiftUI frame. Keep the original fault and
-                        // do not present/count the partially rasterized buffer.
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                            "Layer rendering caught a signal; partial snapshot discarded");
                     }
-                } else if (colorSpace && releaseColorSpace) {
-                    releaseColorSpace(colorSpace);
+                    // The snapshot fallback rasterizes the layer tree while
+                    // SwiftUI is still installing glyph bitmaps and their
+                    // tints. Measured on device: the accepted first frame
+                    // can carry 180-degree-rotated letterforms and
+                    // channel-swapped colours, and because the scene then
+                    // goes idle that frame is never replaced. Ask for
+                    // follow-up paints so the settled tree overwrites it.
+                    if (pres.success && usedSnapshotFallback &&
+                            CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0) {
+                        CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
+                        hm_frame_schedule_arm_settle(CurrentSession().frameSchedule);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
+                            (unsigned long long)CurrentSession().logicalPid);
+                    }
+                    if (pres.success) {
+                        CurrentSession().scenePaints.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    activeProbe = prevProbe;
+                    void *cleanupCtx = ctx;
+                    void *cleanupCS = colorSpace;
+                    if (cleanupCtx && releaseCtx) releaseCtx(cleanupCtx);
+                    if (cleanupCS && releaseColorSpace) releaseColorSpace(cleanupCS);
+                    // A partial tree is diagnostic evidence of a render fault,
+                    // never a valid SwiftUI frame. Keep the original fault and
+                    // do not present/count the partially rasterized buffer.
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Layer rendering caught a signal; partial snapshot discarded");
                 }
             }
         }

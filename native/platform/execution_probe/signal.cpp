@@ -1272,6 +1272,64 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                             &byte, 1) || !byte) break;
                     faultSelector[i] = byte >= 32 && byte < 127 ? static_cast<char>(byte) : '?';
                 }
+                if (activeGuest && uiSnapshot.faultAddress < 0x100 && uiSnapshot.faultPc >= 0x40) {
+                    uint32_t insns[20] {};
+                    if (!hm_guest_copy_in(activeGuest, uiSnapshot.faultPc - 0x40, reinterpret_cast<uint8_t *>(insns), sizeof(insns))) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "Scene pc-0x40..+0x0c: %{public}08x %{public}08x %{public}08x %{public}08x | %{public}08x %{public}08x %{public}08x %{public}08x | %{public}08x %{public}08x %{public}08x %{public}08x | %{public}08x %{public}08x %{public}08x %{public}08x | %{public}08x %{public}08x %{public}08x %{public}08x",
+                            insns[0], insns[1], insns[2], insns[3], insns[4], insns[5], insns[6], insns[7],
+                            insns[8], insns[9], insns[10], insns[11], insns[12], insns[13], insns[14], insns[15],
+                            insns[16], insns[17], insns[18], insns[19]);
+                        // Decode Swift class name of x20 and field offset from adrp/ldr at insns[4..5]
+                        uint64_t x20 = state.regs[20];
+                        uint64_t isa = 0;
+                        uint64_t desc = 0;
+                        int32_t nameRel = 0;
+                        char swiftCls[96] {};
+                        if (x20 > 0x10000 && !hm_guest_copy_in(activeGuest, x20, reinterpret_cast<uint8_t *>(&isa), 8)) {
+                            uint64_t meta = isa & ~7ULL;
+                            uint64_t roTagged = 0;
+                            uint64_t namePtr = 0;
+                            if (meta > 0x10000 && !hm_guest_copy_in(activeGuest, meta + 0x20, reinterpret_cast<uint8_t *>(&roTagged), 8)) {
+                                uint64_t rw = roTagged & ~7ULL;
+                                uint64_t ro = 0;
+                                if (rw > 0x10000 && !hm_guest_copy_in(activeGuest, rw + 0x08, reinterpret_cast<uint8_t *>(&ro), 8)) {
+                                    ro &= ~7ULL;
+                                    if (ro > 0x10000 && !hm_guest_copy_in(activeGuest, ro + 0x18, reinterpret_cast<uint8_t *>(&namePtr), 8) && namePtr > 0x10000) {
+                                        for (size_t i = 0; i + 1 < sizeof(swiftCls); ++i) {
+                                            uint8_t c = 0;
+                                            if (hm_guest_copy_in(activeGuest, namePtr + i, &c, 1) || !c) break;
+                                            swiftCls[i] = (c >= 32 && c < 127) ? static_cast<char>(c) : '?';
+                                        }
+                                    }
+                                }
+                            }
+                            if (!swiftCls[0] && meta > 0x10000 && !hm_guest_copy_in(activeGuest, meta + 0x40, reinterpret_cast<uint8_t *>(&desc), 8) && desc > 0x10000) {
+                                if (!hm_guest_copy_in(activeGuest, desc + 8, reinterpret_cast<uint8_t *>(&nameRel), 4)) {
+                                    uint64_t np = (desc + 8) + static_cast<int64_t>(nameRel);
+                                    for (size_t i = 0; i + 1 < sizeof(swiftCls); ++i) {
+                                        uint8_t c = 0;
+                                        if (hm_guest_copy_in(activeGuest, np + i, &c, 1) || !c) break;
+                                        swiftCls[i] = (c >= 32 && c < 127) ? static_cast<char>(c) : '?';
+                                    }
+                                }
+                            }
+                        }
+                        uint64_t fieldOff = 0;
+                        if ((insns[4] & 0x9f000000U) == 0x90000000U && (insns[5] & 0xffc00000U) == 0xf9400000U) {
+                            const int64_t immlo = (insns[4] >> 29) & 3;
+                            int64_t immhi = (insns[4] >> 5) & 0x7ffff;
+                            if (immhi & 0x40000) immhi |= ~0x7ffffLL;
+                            const uint64_t adrpPc = uiSnapshot.faultPc - 0x30;
+                            const uint64_t page = (adrpPc & ~0xfffULL) + (((immhi << 2) | immlo) << 12);
+                            const uint64_t off = ((insns[5] >> 10) & 0xfffU) << 3;
+                            hm_guest_copy_in(activeGuest, page + off, reinterpret_cast<uint8_t *>(&fieldOff), 8);
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "Scene x20 swiftCls=%{public}s fieldOff=0x%{public}llx x19=0x%{public}llx",
+                            swiftCls[0] ? swiftCls : "?", (unsigned long long)fieldOff, (unsigned long long)state.regs[19]);
+                    }
+                }
                 if (activeGuest && state.regs[30] >= 4) {
                     uint32_t callInsn = 0;
                     const uint64_t callSite = hm_pac_strip_instruction(state.regs[30]) - 4;
