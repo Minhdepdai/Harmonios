@@ -847,6 +847,8 @@ pub(super) fn send_unrouted(
                                 len
                             })
                         });
+                        process.workqueue.machport_message_arrived(&process.ports, local);
+                        process.xpc.notify();
                     }
                 }
             }
@@ -904,6 +906,8 @@ pub(super) fn send_unrouted(
                             len
                         })
                     });
+                    process.workqueue.machport_message_arrived(&process.ports, local);
+                    process.xpc.notify();
                 }
                 return Some(0);
             }
@@ -952,6 +956,8 @@ pub(super) fn send_unrouted(
                             len
                         })
                     });
+                    process.workqueue.machport_message_arrived(&process.ports, local);
+                    process.xpc.notify();
                 }
                 return Some(0);
             }
@@ -979,6 +985,8 @@ pub(super) fn send_unrouted(
                             len
                         })
                     });
+                    process.workqueue.machport_message_arrived(&process.ports, local);
+                    process.xpc.notify();
                 }
             }
         }
@@ -1008,6 +1016,8 @@ pub(super) fn send_unrouted(
                             len
                         })
                     });
+                    process.workqueue.machport_message_arrived(&process.ports, local);
+                    process.xpc.notify();
                 }
             }
         }
@@ -2803,6 +2813,30 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(0x1000_4006);
             }
         }
+        // In standalone mode (no SpringBoard/FrontBoard), UIApplicationMain enters
+        // GSEventRunModal -> __CFRunLoopRun -> __CFRunLoopServiceMachPort with an
+        // unbounded 2-vector port-set receive (e.g. a1=0x507000806) before
+        // HmProbeUiScene() has established a UIWindow and registered `scene_port`.
+        // Because `HmProbeUiScene()` is injected only when mach_msg2 returns
+        // MACH_RCV_TIMED_OUT (`idleMachReceive`), sleeping forever here deadlocks
+        // startup before UIWindow creation. Bound the wait to 100ms until
+        // `scene_port != 0`, after which the RunLoop stays fully event-driven.
+        let standalone_pre_scene_runloop = is_standalone_bootstrap()
+            && is_port_set
+            && !timed_wait
+            && vector
+            && nvec == 2
+            && process.xpc.scene_port.load(Ordering::Acquire) == 0;
+        if should_wake_standalone_pre_scene_runloop(
+            process,
+            is_port_set,
+            timed_wait,
+            vector,
+            nvec,
+            started.elapsed(),
+        ) {
+            return Some(0x1000_4003);
+        }
         if !is_port_set
             && !logged_sim_wait
             && started.elapsed() >= Duration::from_secs(3)
@@ -2886,8 +2920,12 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // polling at a fixed 20ms quantum, while avoiding idle 50Hz wake storms
         // across dormant simulator daemon threads.
         let idle_fallback = if standalone_sync_wait {
-                Duration::from_millis(5)
-            } else if !is_port_set && !logged_sim_wait {
+            Duration::from_millis(5)
+        } else if standalone_pre_scene_runloop {
+            Duration::from_millis(100)
+                .saturating_sub(started.elapsed())
+                .clamp(Duration::from_millis(5), Duration::from_millis(100))
+        } else if !is_port_set && !logged_sim_wait {
                 Duration::from_secs(3)
                     .saturating_sub(started.elapsed())
                     .clamp(Duration::from_millis(20), Duration::from_millis(250))
@@ -3099,6 +3137,23 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         buffers.remove_reply(index);
         Some(0)
     })?
+}
+
+fn should_wake_standalone_pre_scene_runloop(
+    process: &Process,
+    is_port_set: bool,
+    timed_wait: bool,
+    vector: bool,
+    nvec: u32,
+    elapsed: Duration,
+) -> bool {
+    is_standalone_bootstrap()
+        && is_port_set
+        && !timed_wait
+        && vector
+        && nvec == 2
+        && process.xpc.scene_port.load(Ordering::Acquire) == 0
+        && elapsed >= Duration::from_millis(100)
 }
 
 fn should_unblock_local_only_sync_reply_wait(
@@ -4920,5 +4975,105 @@ mod tests {
         assert_eq!(left, (delivered_addr - 1024) as u64);
         assert_eq!(&memory[delivered_addr + 60..delivered_addr + 64], b"OKAY");
         assert!(!local_message_waiting(&process, reply_port));
+    }
+
+    #[test]
+    fn standalone_pre_scene_runloop_port_set_receive_times_out_until_scene_port_registered() {
+        unsafe extern "C" fn noop_gate() {}
+
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(79, 1, 99);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.wait_leave = Some(noop_gate);
+        process.wait_enter = Some(noop_gate);
+
+        let port_set = process.ports.allocate_port_set().unwrap();
+        let member = process.ports.construct(0x10).unwrap();
+        assert_eq!(process.ports.insert_member(member, port_set), 0);
+
+        // Two-vector CFRunLoop receive layout (message + auxiliary).
+        let vec_addr = 512usize;
+        let msg_buf = 1024usize;
+        let aux_buf = 4096usize;
+        memory[vec_addr..vec_addr + 8].copy_from_slice(&(msg_buf as u64).to_le_bytes());
+        put(&mut memory[vec_addr..], 20, 2048);
+        memory[vec_addr + 24..vec_addr + 32].copy_from_slice(&(aux_buf as u64).to_le_bytes());
+        put(&mut memory[vec_addr + 24..], 20, 128);
+
+        let cf_unbounded_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                vec_addr as u64,
+                0x5_0700_0806, // MACH64_MSG_VECTOR | MACH64_SEND_MQ_CALL | RCV_MSG | RCV_LARGE | RCV_VOUCHER | trailer 7
+                2u64 << 32,
+                0,
+                0,
+                u64::from(port_set) << 32,
+                2,
+                0,
+            ],
+            ..Default::default()
+        };
+
+        assert!(!should_wake_standalone_pre_scene_runloop(
+            &process,
+            true,
+            false,
+            true,
+            2,
+            Duration::from_millis(50),
+        ));
+        assert!(should_wake_standalone_pre_scene_runloop(
+            &process,
+            true,
+            false,
+            true,
+            2,
+            Duration::from_millis(100),
+        ));
+        // Non-port-set, timed, or 1-vector waits must never be woken by this path.
+        assert!(!should_wake_standalone_pre_scene_runloop(
+            &process,
+            false,
+            false,
+            true,
+            2,
+            Duration::from_secs(5),
+        ));
+        assert!(!should_wake_standalone_pre_scene_runloop(
+            &process,
+            true,
+            true,
+            true,
+            2,
+            Duration::from_secs(5),
+        ));
+        assert!(!should_wake_standalone_pre_scene_runloop(
+            &process,
+            true,
+            false,
+            true,
+            1,
+            Duration::from_secs(5),
+        ));
+
+        // Actual receive() call wakes after ~100ms with MACH_RCV_TIMED_OUT so
+        // darwin_dispatch.cpp can inject HmProbeUiScene().
+        let t0 = std::time::Instant::now();
+        assert_eq!(receive(&process, &cf_unbounded_frame), Some(0x1000_4003));
+        assert!(t0.elapsed() >= Duration::from_millis(85));
+
+        // Once scene_port is registered, the unbounded RunLoop receive stays silent.
+        assert!(register_scene_port(&process, member));
+        assert!(!should_wake_standalone_pre_scene_runloop(
+            &process,
+            true,
+            false,
+            true,
+            2,
+            Duration::from_secs(60),
+        ));
     }
 }

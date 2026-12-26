@@ -2633,11 +2633,13 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     }();
                     inspectMark("renderBegin", inspectContentStartedNs);
                     InstallExceptionObserver();
+                    const bool caRendererPoisoned = useRealCaRenderer && hm_ca_renderer_is_poisoned();
+                    const bool tryRealCaRenderer = useRealCaRenderer && !caRendererPoisoned;
                     const bool useDirectVkPresent =
-                        useRealCaRenderer && vkSwapchainEnabled && hm_harmony_surface_is_visible();
+                        tryRealCaRenderer && vkSwapchainEnabled && hm_harmony_surface_is_visible();
                     int realResult = -1;
                     bool alreadyPresentedToSwapchain = false;
-                    if (useRealCaRenderer) {
+                    if (tryRealCaRenderer) {
                         static std::atomic<bool> s_axWarmed {false};
                         if (!s_axWarmed.exchange(true, std::memory_order_acq_rel)) {
                             cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -2675,14 +2677,15 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             hm_ca_renderer_abort_current_frame();
                             realResult = -1;
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
-                                "CARenderer faulted during render; falling back to renderInContext:");
+                                "CARenderer faulted during render (poisoned=%{public}d); falling back to renderInContext:",
+                                hm_ca_renderer_is_poisoned() ? 1 : 0);
                         }
                         activeProbe = savedCaProbe;
                     }
                     // Keep ObserveSceneException installed after CARenderer so app/background
                     // thread NSExceptions are still captured in HarmoniosException logs.
                     inspectMark("renderEnd", inspectContentStartedNs);
-                    if (verboseFrameLog || realResult != 0) {
+                    if (verboseFrameLog || (tryRealCaRenderer && realResult != 0)) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "Scene context for real render: %{public}p result=%{public}d err=%{public}s",
                             sceneContext, realResult, renderError);
@@ -2737,6 +2740,19 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     }
                     if (needCpuSnapshot) {
                         usedSnapshotFallback = true;
+                        if (useRealCaRenderer) {
+                            // Revert any in-place vertical contentsTransform/gravity/center flips
+                            // that NormalizeStandaloneLayerContentsOrientation applied for GPU CARenderer
+                            // before CARenderer faulted; renderInContext: + hm_rgba_to_bgra_bottom_up
+                            // already produces upright pixels.
+                            sigjmp_buf restoreJump;
+                            auto *savedRestoreProbe = activeProbe;
+                            if (sigsetjmp(restoreJump, 1) == 0) {
+                                activeProbe = &restoreJump;
+                                hm_ca_renderer_restore_standalone_orientation(renderLayer ? renderLayer : rootViewLayer);
+                            }
+                            activeProbe = savedRestoreProbe;
+                        }
                         if (!cgDlsym) cgDlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
                         if (cgDlsym) {
                             void *rtldDef = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
@@ -2751,8 +2767,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         void *localCtx = (localCS && createBitmapCtx) ? createBitmapCtx(
                             pixels.data(), width, height, 8, width * 4, localCS, 0x4001) : nullptr;
                         ctx = localCtx;
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "BitmapCtx: cs=%{public}p ctx=%{public}p", localCS, localCtx);
+                        if (verboseFrameLog || !localCtx) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "BitmapCtx: cs=%{public}p ctx=%{public}p", localCS, localCtx);
+                        }
                         if (localCtx) {
                             auto &bitmapFormatProbeDone = CurrentSession().bitmapFormatProbeDone;
                             if (!bitmapFormatProbeDone) {
@@ -2776,8 +2794,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                 }
                             }
                             inspectMark("snapshotContext", inspectContentStartedNs);
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                                "rendering view hierarchy via renderInContext: width=%{public}u height=%{public}u", width, height);
+                            if (verboseFrameLog) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "rendering view hierarchy via renderInContext: width=%{public}u height=%{public}u", width, height);
+                            }
                             double scaleX = 1, scaleY = 1;
                             if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h, &scaleX, &scaleY)) {
                                 using ScaleContext = void (*)(void *, double, double);
@@ -2785,15 +2805,19 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                     cgDlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGContextScaleCTM")) : nullptr;
                                 if (scale) {
                                     scale(localCtx, scaleX, scaleY);
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                        "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
+                                    if (verboseFrameLog) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
+                                    }
                                 }
                             }
                             callObjects(renderLayer ? renderLayer : rootViewLayer, "renderInContext:", localCtx);
                             const bool converted = hm_rgba_to_bgra_bottom_up(
                                 pixels.data(), pixels.size(), width, height, width * 4);
-                            OH_LOG_Print(LOG_APP, converted ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosScene",
-                                "Quartz RGBA to top-left BGRA conversion=%{public}d", converted ? 1 : 0);
+                            if (verboseFrameLog || !converted) {
+                                OH_LOG_Print(LOG_APP, converted ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "Quartz RGBA to top-left BGRA conversion=%{public}d", converted ? 1 : 0);
+                            }
                             inspectMark("render", inspectContentStartedNs);
                             if (releaseCtx) { releaseCtx(localCtx); ctx = nullptr; }
                             if (localCS && releaseColorSpace) { releaseColorSpace(localCS); colorSpace = nullptr; }

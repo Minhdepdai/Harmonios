@@ -979,13 +979,14 @@ impl State {
         let mp_hwm = self.machport_hwm.load(Ordering::Acquire).min(MACHPORT_CAPACITY);
         for registration in &self.machports[..mp_hwm] {
             let workloop = registration.workloop.load(Ordering::Acquire);
+            let ident = registration.ident.load(Ordering::Acquire) as u32;
             if workloop != 0
                 && workloop != Self::ANON_MACHPORT_WORKLOOP
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
                 && (registration.ready.load(Ordering::Acquire)
-                    || process
-                        .vpm_inbox
-                        .has_pending_for(&process.ports, registration.ident.load(Ordering::Acquire) as u32))
+                    || (ident != 0
+                        && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                            || super::xpc::local_message_waiting(process, ident))))
                 && !self.machport_leased(workloop)
             {
                 return workloop;
@@ -1095,8 +1096,10 @@ impl State {
             }
             let ident = registration.ident.load(Ordering::Acquire) as u32;
             let was_ready = registration.ready.swap(false, Ordering::AcqRel);
-            let has_vpm = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
-            if !was_ready && !has_vpm {
+            let has_pending = ident != 0
+                && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                    || super::xpc::local_message_waiting(process, ident));
+            if !was_ready && !has_pending {
                 continue;
             }
             let mut bytes = [0u8; KEVENT_QOS_SIZE];
@@ -2231,7 +2234,9 @@ impl State {
             {
                 let ident = registration.ident.load(Ordering::Acquire) as u32;
                 if registration.ready.load(Ordering::Acquire)
-                    || (ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident))
+                    || (ident != 0
+                        && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                            || super::xpc::local_message_waiting(process, ident)))
                 {
                     return true;
                 }
@@ -2319,8 +2324,10 @@ impl State {
             }
             let ident = registration.ident.load(Ordering::Acquire) as u32;
             let was_ready = registration.ready.swap(false, Ordering::AcqRel);
-            let has_vpm = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
-            if !was_ready && !has_vpm {
+            let has_pending = ident != 0
+                && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                    || super::xpc::local_message_waiting(process, ident));
+            if !was_ready && !has_pending {
                 continue;
             }
             let mut bytes = [0u8; KEVENT_QOS_SIZE];

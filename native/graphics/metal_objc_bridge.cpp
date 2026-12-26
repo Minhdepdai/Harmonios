@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
 #include <mutex>
 #if defined(__linux__) || defined(__OHOS__)
 #include <sched.h>
@@ -5172,7 +5173,7 @@ struct StandaloneFlipSession {
 };
 
 static std::mutex g_standaloneFlipMu;
-static std::unordered_map<RendererSessionState *, StandaloneFlipSession> g_standaloneFlipSessions;
+static std::unordered_map<RendererSessionState *, std::shared_ptr<StandaloneFlipSession>> g_standaloneFlipSessions;
 
 static bool AffineClose(const CGAffineTransform &a, const CGAffineTransform &b) {
     return std::fabs(a.a - b.a) < 1e-3 && std::fabs(a.b - b.b) < 1e-3 &&
@@ -5363,8 +5364,14 @@ size_t NormalizeStandaloneLayerContentsOrientation(void *rootLayer, double displ
     const bool collectDiag = s_flipLogs.load(std::memory_order_relaxed) < 12;
     const bool enforceRetina = std::isfinite(displayScale) && displayScale > 1.05 && displayScale <= 6.0;
 
-    std::unique_lock<std::mutex> flipLock(g_standaloneFlipMu);
-    auto &flipSess = g_standaloneFlipSessions[&r];
+    std::shared_ptr<StandaloneFlipSession> flipSessPtr;
+    {
+        std::lock_guard<std::mutex> flipLock(g_standaloneFlipMu);
+        auto &slot = g_standaloneFlipSessions[&r];
+        if (!slot) slot = std::make_shared<StandaloneFlipSession>();
+        flipSessPtr = slot;
+    }
+    auto &flipSess = *flipSessPtr;
     const uint64_t curFrame = ++flipSess.frameCounter;
 
     bool txOpened = false;
@@ -5652,6 +5659,139 @@ size_t NormalizeStandaloneLayerContentsOrientation(void *rootLayer, double displ
     return flippedCount + scaleUpgradedCount;
 }
 
+// Reverts in-place contentsTransform / contentsGravity / contentsCenter flips
+// applied by NormalizeStandaloneLayerContentsOrientation so software
+// renderInContext: + hm_rgba_to_bgra_bottom_up does not double-flip layers
+// upside-down after a CARenderer fault or fallback.
+size_t RestoreStandaloneLayerContentsOrientation(void *rootLayer) {
+    auto &r = R();
+    std::shared_ptr<StandaloneFlipSession> flipSessPtr;
+    {
+        std::lock_guard<std::mutex> flipLock(g_standaloneFlipMu);
+        auto sessIt = g_standaloneFlipSessions.find(&r);
+        if (sessIt == g_standaloneFlipSessions.end() || !sessIt->second) {
+            return 0;
+        }
+        flipSessPtr = sessIt->second;
+    }
+    auto &flipSess = *flipSessPtr;
+    if (flipSess.records.empty()) {
+        return 0;
+    }
+    if (!rootLayer) {
+        flipSess.records.clear();
+        return 0;
+    }
+    const MsgSendFn msgSend = GetMsgSend();
+    if (!msgSend) {
+        flipSess.records.clear();
+        return 0;
+    }
+
+    void *txCls = Cls("CATransaction");
+    void *selBegin = Sel("begin");
+    void *selCommit = Sel("commit");
+    void *selFlush = Sel("flush");
+    void *selSetDisableActions = Sel("setDisableActions:");
+    void *selContentsTransform = Sel("contentsTransform");
+    void *selSetContentsTransform = Sel("setContentsTransform:");
+    void *selContentsGravity = Sel("contentsGravity");
+    void *selSetContentsGravity = Sel("setContentsGravity:");
+    void *selContentsCenter = Sel("contentsCenter");
+    void *selSetContentsCenter = Sel("setContentsCenter:");
+    void *selMask = Sel("mask");
+    void *selSublayers = Sel("sublayers");
+    void *selCount = Sel("count");
+    void *selObjectAtIndex = Sel("objectAtIndex:");
+    void *selUTF8String = Sel("UTF8String");
+
+    bool txOpened = false;
+    auto ensureTx = [&]() {
+        if (!txOpened && txCls) {
+            MsgFastVoid(msgSend, txCls, selBegin);
+            MsgFastVoid(msgSend, txCls, selSetDisableActions, true);
+            txOpened = true;
+        }
+    };
+
+    size_t restoredCount = 0;
+    static thread_local std::vector<std::pair<void *, int>> restoreStack;
+    static thread_local std::unordered_set<void *> restoreVisited;
+    restoreStack.clear();
+    restoreVisited.clear();
+    if (restoreStack.capacity() < 256) restoreStack.reserve(256);
+    if (restoreVisited.bucket_count() < 512) restoreVisited.reserve(512);
+
+    hm::probe::SyncCurrentGuestX18();
+    restoreStack.emplace_back(rootLayer, 0);
+    while (!restoreStack.empty() && !flipSess.records.empty()) {
+        auto [cur, depth] = restoreStack.back();
+        restoreStack.pop_back();
+        if (!cur || depth > 128 || restoreVisited.size() >= 16384) continue;
+        if (!restoreVisited.insert(cur).second) continue;
+
+        if (auto recIt = flipSess.records.find(cur); recIt != flipSess.records.end()) {
+            const StandaloneFlipRecord &rec = recIt->second;
+            bool layerRestored = false;
+            const CGAffineTransform ct = MsgFast<CGAffineTransform>(msgSend, cur, selContentsTransform);
+            if (AffineClose(ct, rec.appliedCt) || (ct.d < 0.0 && rec.origCt.d > 0.0)) {
+                ensureTx();
+                MsgFastVoid(msgSend, cur, selSetContentsTransform, rec.origCt);
+                layerRestored = true;
+            }
+            if (rec.swappedGravity) {
+                if (void *gravObj = MsgFast<void *>(msgSend, cur, selContentsGravity)) {
+                    const char *gravStr = MsgFast<const char *>(msgSend, gravObj, selUTF8String);
+                    if (gravStr && std::strcmp(gravStr, rec.appliedGravity.c_str()) == 0) {
+                        ensureTx();
+                        MsgFastVoid(msgSend, cur, selSetContentsGravity, NsString(rec.origGravity.c_str()));
+                        layerRestored = true;
+                    }
+                }
+            }
+            if (rec.mirroredCenter) {
+                const CGRect cc = MsgFast<CGRect>(msgSend, cur, selContentsCenter);
+                if (RectClose(cc, rec.appliedCenter)) {
+                    ensureTx();
+                    MsgFastVoid(msgSend, cur, selSetContentsCenter, rec.origCenter);
+                    layerRestored = true;
+                }
+            }
+            if (layerRestored) ++restoredCount;
+            flipSess.records.erase(recIt);
+        }
+
+        if (void *mask = MsgFast<void *>(msgSend, cur, selMask)) {
+            if (mask != cur) restoreStack.emplace_back(mask, depth + 1);
+        }
+        if (void *subs = MsgFast<void *>(msgSend, cur, selSublayers)) {
+            const uint64_t cnt = MsgFast<uint64_t>(msgSend, subs, selCount);
+            for (uint64_t i = 0; i < cnt && i < 4096; ++i) {
+                if (void *child = MsgFast<void *>(msgSend, subs, selObjectAtIndex, i)) {
+                    restoreStack.emplace_back(child, depth + 1);
+                }
+            }
+        }
+    }
+
+    flipSess.records.clear();
+    if (txOpened && txCls) {
+        MsgFastVoid(msgSend, txCls, selCommit);
+        MsgFastVoid(msgSend, txCls, selFlush);
+    }
+    hm::probe::SyncCurrentGuestX18();
+
+    if (restoredCount > 0) {
+        static std::atomic<uint32_t> s_restoreLogs {0};
+        if (s_restoreLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+                "Restored standalone layer contents orientation for renderInContext: fallback restored=%{public}zu",
+                restoredCount);
+        }
+    }
+    return restoredCount;
+}
+
 thread_local HmVkSwapchainPresentFn t_swapchainPresentFn = nullptr;
 thread_local const uint32_t *t_layerRegions = nullptr;
 thread_local size_t t_layerRegionCount = 0;
@@ -5713,6 +5853,7 @@ void hm_ca_renderer_cleanup_session() {
     r.layerTarget.logicalHeight = 0;
     r.layerTarget.busy.store(false, std::memory_order_release);
     r.layerTarget.poisoned.store(false, std::memory_order_release);
+    r.layerTarget.consecutiveAborts.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(r.handleMutex);
     for (auto &kv : r.handles) ReleaseRustHandle(kv.second.kind, kv.second.handle);
     r.handles.clear();
@@ -5990,6 +6131,7 @@ int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t wi
             output == nullptr && skipCleanFrameEnabled) {
         MsgVoid(renderer, "endFrame");
         DrainReadyCommandBuffers();
+        target.consecutiveAborts.store(0, std::memory_order_release);
         target.poisoned.store(false, std::memory_order_release);
         return 0;
     }
@@ -6072,6 +6214,7 @@ int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t wi
                 hm_metal_objc_command_buffer_release(fence);
             }
             target.frames.fetch_add(1, std::memory_order_relaxed);
+            target.consecutiveAborts.store(0, std::memory_order_release);
             target.poisoned.store(false, std::memory_order_release);
             static std::atomic<uint32_t> s_presentFailLogs {0};
             const uint32_t n = s_presentFailLogs.fetch_add(1, std::memory_order_relaxed);
@@ -6136,6 +6279,7 @@ int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t wi
     }
 
     target.frames.fetch_add(1, std::memory_order_relaxed);
+    target.consecutiveAborts.store(0, std::memory_order_release);
     target.poisoned.store(false, std::memory_order_release);
     return 0;
 }
@@ -6228,21 +6372,44 @@ void hm_ca_renderer_abort_current_frame() {
     auto &r = R();
     auto &target = r.layerTarget;
     const bool wasBusy = target.busy.exchange(false, std::memory_order_release);
-    const bool wasPoisoned = target.poisoned.exchange(false, std::memory_order_release);
+    const bool wasPoisoned = target.poisoned.load(std::memory_order_acquire);
+    const uint32_t aborts = target.consecutiveAborts.fetch_add(1, std::memory_order_acq_rel) + 1;
     const bool hadRenderer = (target.renderer != nullptr);
     const uint32_t w = target.width;
     const uint32_t h = target.height;
     const uint64_t frames = target.frames.load(std::memory_order_relaxed);
-    target.renderer = nullptr;
-    target.root = nullptr;
+    // If we siglongjmp'd out mid-frame inside CARenderer (wasPoisoned==true) or
+    // faulted repeatedly before beginFrameAtTime:, QuartzCore's internal
+    // dispatch_once/lock state on this thread may be permanently wedged.
+    // Keep target.poisoned=true instead of leaking thousands of CARenderer
+    // instances and re-faulting every frame.
+    const bool keepPoisoned = wasPoisoned || aborts >= 2;
+    if (keepPoisoned) {
+        target.poisoned.store(true, std::memory_order_release);
+    } else {
+        target.poisoned.store(false, std::memory_order_release);
+        target.renderer = nullptr;
+        target.root = nullptr;
+    }
     static std::atomic<uint32_t> s_abortLogs {0};
     const uint32_t n = s_abortLogs.fetch_add(1, std::memory_order_relaxed);
     if (n < 16 || (n % 120) == 0) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
-            "hm_ca_renderer_abort_current_frame pid=%{public}u hadRenderer=%{public}d busy=%{public}d poisoned=%{public}d target=%{public}ux%{public}u frames=%{public}llu",
-            CurrentPid(), int(hadRenderer), int(wasBusy), int(wasPoisoned), w, h,
+            "hm_ca_renderer_abort_current_frame pid=%{public}u hadRenderer=%{public}d busy=%{public}d poisoned=%{public}d keepPoisoned=%{public}d aborts=%{public}u target=%{public}ux%{public}u frames=%{public}llu",
+            CurrentPid(), int(hadRenderer), int(wasBusy), int(wasPoisoned), int(keepPoisoned), aborts, w, h,
             static_cast<unsigned long long>(frames));
     }
+}
+
+bool hm_ca_renderer_is_poisoned() {
+    return R().layerTarget.poisoned.load(std::memory_order_acquire);
+}
+
+size_t hm_ca_renderer_restore_standalone_orientation(void *rootLayer) {
+    if (!rootLayer || hm::probe::CurrentSession().fullSimulatorProcess.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    return RestoreStandaloneLayerContentsOrientation(rootLayer);
 }
 
 bool hm_ca_renderer_present_current_target_to_swapchain(uint32_t width, uint32_t height,

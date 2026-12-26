@@ -1054,6 +1054,74 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && (!info || reinterpret_cast<uintptr_t>(info->si_addr) == 0x10ULL) &&
+            ((state.pc == gBase + 0xad97860ULL && state.regs[8] == 0) ||
+             (state.pc == gBase + 0xb2d52b0ULL && state.regs[0] == 0) ||
+             (state.pc == gBase + 0xb2d6090ULL && state.regs[21] == 0))) {
+            // SwiftUI PlatformGroupContainer.fillerItems (ivar global cache+0x6b328628)
+            // dereferences `ldr xCount, [xArr, #16]` on a NULL Array storage pointer
+            // (fault address 0x10) before `cbz xCount, empty_exit`:
+            // - cache+0xad97860: PlatformGroupContainer.updateFillerItems(for:) (`ldr x8, [x8, #16]`)
+            // - cache+0xb2d52b0: fillerItems loop (`ldr x20, [x0, #16]`)
+            // - cache+0xb2d6090: fillerItems loop (`ldr x24, [x21, #16]`)
+            // Self-heal the NULL ivar slot with Swift's immortal `_swiftEmptyArrayStorage`
+            // (GOT slot cache+0x60156ea0, verified count == 0) so subsequent bounds/layout
+            // passes never fault again, and continue with count == 0.
+            const uint64_t pcOff = state.pc - gBase;
+            const uint64_t obj = (pcOff == 0xb2d52b0ULL) ? state.regs[19] : state.regs[20];
+            const uint64_t ivarOff = (pcOff == 0xad97860ULL) ? state.regs[21] : state.regs[8];
+            uint64_t emptyArr = 0;
+            uint64_t isa = 0;
+            bool repaired = false;
+            if (activeGuest) {
+                uint64_t gotVal = 0;
+                uint64_t emptyCount = 1;
+                if (!hm_guest_copy_in(activeGuest, gBase + 0x60156ea0ULL,
+                        reinterpret_cast<uint8_t *>(&gotVal), sizeof(gotVal)) &&
+                    gotVal >= 0x10000ULL && !(gotVal & 7ULL) &&
+                    !hm_guest_copy_in(activeGuest, gotVal + 16ULL,
+                        reinterpret_cast<uint8_t *>(&emptyCount), sizeof(emptyCount)) &&
+                    emptyCount == 0) {
+                    emptyArr = gotVal;
+                }
+                if (obj >= 0x10000ULL && !(obj & 7ULL)) {
+                    (void)hm_guest_copy_in(activeGuest, obj,
+                        reinterpret_cast<uint8_t *>(&isa), sizeof(isa));
+                    if (emptyArr && ivarOff >= 8ULL && ivarOff < 0x2000ULL && !(ivarOff & 7ULL)) {
+                        uint64_t curSlot = 1;
+                        if (!hm_guest_copy_in(activeGuest, obj + ivarOff,
+                                reinterpret_cast<uint8_t *>(&curSlot), sizeof(curSlot)) &&
+                            curSlot == 0 &&
+                            !hm_guest_copy_out(activeGuest, obj + ivarOff,
+                                reinterpret_cast<const uint8_t *>(&emptyArr), sizeof(emptyArr))) {
+                            repaired = true;
+                        }
+                    }
+                }
+            }
+            static std::atomic<int> fillerLogs {0};
+            if (fillerLogs.fetch_add(1, std::memory_order_relaxed) < 5) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "SwiftUI PlatformGroupContainer.fillerItems NULL recovered pcOff=0x%{public}llx lrOff=0x%{public}llx obj=0x%{public}llx isa=0x%{public}llx ivarOff=0x%{public}llx emptyArr=0x%{public}llx repaired=%{public}d",
+                    (unsigned long long)pcOff,
+                    (unsigned long long)(state.regs[30] >= gBase ? state.regs[30] - gBase : state.regs[30]),
+                    (unsigned long long)obj, (unsigned long long)isa,
+                    (unsigned long long)ivarOff, (unsigned long long)emptyArr,
+                    repaired ? 1 : 0);
+            }
+            if (pcOff == 0xad97860ULL) {
+                state.regs[8] = 0;
+            } else if (pcOff == 0xb2d52b0ULL) {
+                if (emptyArr) state.regs[0] = emptyArr;
+                state.regs[20] = 0;
+            } else {
+                if (emptyArr) state.regs[21] = emptyArr;
+                state.regs[24] = 0;
+            }
+            state.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (info && reinterpret_cast<uintptr_t>(info->si_addr) == state.pc) {
             char mapLine[256] = "none";
             if (int mfd = open("/proc/self/maps", O_RDONLY); mfd >= 0) {

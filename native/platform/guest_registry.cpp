@@ -797,6 +797,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
             const uint64_t lr = session.activeRootLr.load(std::memory_order_relaxed);
             const uint64_t a0 = session.activeRootArg0.load(std::memory_order_relaxed);
             const uint64_t a1 = session.activeRootArg1.load(std::memory_order_relaxed);
+            const uint64_t a3 = session.activeRootArg3.load(std::memory_order_relaxed);
+            const uint64_t a5 = session.activeRootArg5.load(std::memory_order_relaxed);
             uint64_t fp = session.activeRootFp.load(std::memory_order_relaxed) & 0x0000ffffffffffffULL;
             std::string bt;
             for (int f = 0; f < 8 && session.g_activeGuest && fp && (fp & 15ULL) == 0; ++f) {
@@ -816,12 +818,27 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
                 if (nextFp <= fp || nextFp - fp > (1ULL << 20)) break;
                 fp = nextFp;
             }
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                "[TUNE] standalone_stall tick=%{public}d sys=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx bt=[%{public}s]",
-                sStallTicks, (long long)sys,
-                (unsigned long long)(base && pc >= base ? pc - base : pc),
-                (unsigned long long)(base && lr >= base ? lr - base : lr),
-                (unsigned long long)a0, (unsigned long long)a1, bt.c_str());
+            if (sys == -47) {
+                const uint32_t rcvPort = static_cast<uint32_t>(a5 >> 32);
+                const uint32_t remotePort = static_cast<uint32_t>(a3 & 0xffffffffULL);
+                const uint32_t localPort = static_cast<uint32_t>(a3 >> 32);
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_stall tick=%{public}d sys=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx rcv=0x%{public}x remote=0x%{public}x local=0x%{public}x metal=%{public}d bt=[%{public}s]",
+                    sStallTicks, (long long)sys,
+                    (unsigned long long)(base && pc >= base ? pc - base : pc),
+                    (unsigned long long)(base && lr >= base ? lr - base : lr),
+                    (unsigned long long)a0, (unsigned long long)a1,
+                    rcvPort, remotePort, localPort,
+                    session.simMetalDeviceRegistered.load(std::memory_order_relaxed) ? 1 : 0,
+                    bt.c_str());
+            } else {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "[TUNE] standalone_stall tick=%{public}d sys=%{public}lld pc=0x%{public}llx lr=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx bt=[%{public}s]",
+                    sStallTicks, (long long)sys,
+                    (unsigned long long)(base && pc >= base ? pc - base : pc),
+                    (unsigned long long)(base && lr >= base ? lr - base : lr),
+                    (unsigned long long)a0, (unsigned long long)a1, bt.c_str());
+            }
             if (sys == 375 && a0 > 0x100000 && session.g_activeGuest) {
                 uint64_t qwords[12] {};
                 if (!hm_guest_copy_in(session.g_activeGuest, a0, reinterpret_cast<uint8_t *>(qwords), sizeof(qwords))) {

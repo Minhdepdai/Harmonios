@@ -386,6 +386,8 @@ struct GuestSessionState {
     std::atomic<uint64_t> activeRootFp {0};
     std::atomic<uint64_t> activeRootArg0 {0};
     std::atomic<uint64_t> activeRootArg1 {0};
+    std::atomic<uint64_t> activeRootArg3 {0};
+    std::atomic<uint64_t> activeRootArg5 {0};
     struct ActiveWorkerSnap {
         std::atomic<int64_t> syscall {0};
         std::atomic<uint64_t> workloop {0};

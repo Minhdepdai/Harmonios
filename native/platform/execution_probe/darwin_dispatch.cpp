@@ -793,6 +793,8 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
                 sess.activeRootArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
                 sess.activeRootArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
+                sess.activeRootArg3.store(fastFrame.arguments[3], std::memory_order_relaxed);
+                sess.activeRootArg5.store(fastFrame.arguments[5], std::memory_order_relaxed);
                 sess.activeRootSyscall.store(fastNum, std::memory_order_release);
                 if (!isHeadless) {
                     gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
@@ -1059,6 +1061,8 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
         sess.activeRootArg0.store(frame.arguments[0], std::memory_order_relaxed);
         sess.activeRootArg1.store(frame.arguments[1], std::memory_order_relaxed);
+        sess.activeRootArg3.store(frame.arguments[3], std::memory_order_relaxed);
+        sess.activeRootArg5.store(frame.arguments[5], std::memory_order_relaxed);
         sess.activeRootSyscall.store(frame.number, std::memory_order_release);
         if (!isHeadless) {
             gRootGuestBegin.store(gBegin, std::memory_order_relaxed);

@@ -739,14 +739,14 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             int(inspectingUiSnapshot), (unsigned long long)session.scenePaints.load(std::memory_order_relaxed));
     }
     if constexpr (Phase == 0) {
+        if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
+            session.stopRequested.load(std::memory_order_acquire)) return;
         timespec phaseTs {};
         if (clock_gettime(CLOCK_MONOTONIC, &phaseTs) == 0) {
             session.lastUpdatePhase2Ns.store(
                 uint64_t(phaseTs.tv_sec) * 1000000000ULL + phaseTs.tv_nsec,
                 std::memory_order_relaxed);
         }
-        if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
-            session.stopRequested.load(std::memory_order_acquire)) return;
         if (session.surface) {
             bool visible = true;
             {
@@ -1633,8 +1633,11 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
             &CurrentSession() != session || guestWorker ||
             session->rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid)) ||
             session->stopRequested.load(std::memory_order_acquire) || inspectingUiSnapshot ||
-            session->sceneEventDispatching || session->scenePainting ||
-            !session->renderer->layerTarget.frames.load(std::memory_order_acquire)) return;
+            session->sceneEventDispatching || session->scenePainting) return;
+    const bool hasFrameOutput =
+        session->renderer->layerTarget.frames.load(std::memory_order_acquire) > 0 ||
+        session->scenePaints.load(std::memory_order_relaxed) > 0;
+    if (!hasFrameOutput) return;
     if (activity == beforeSources) {
         const bool isStandalone = !session->fullSimulatorProcess.load(std::memory_order_acquire);
         const bool tapReady = isStandalone
@@ -1721,11 +1724,17 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
         if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
             const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
             const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
-            const uint64_t minIntervalNs = scheduleActive ? 8000000ULL : 16000000ULL;
+            const bool cpuFallback = hm_ca_renderer_is_poisoned();
+            const uint64_t minIntervalNs = cpuFallback
+                ? (scheduleActive ? 33000000ULL : 66000000ULL)
+                : (scheduleActive ? 8000000ULL : 16000000ULL);
             if (lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < minIntervalNs) {
                 return;
             }
         }
+    }
+    if (scheduleActive && session->sceneUpdatePhaseHits[2] == 0) {
+        (void)hm_frame_schedule_advance_update(session->frameSchedule);
     }
     session->sceneNeedsFrame.store(false, std::memory_order_release);
     session->scenePainting = true;
@@ -1760,7 +1769,11 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
         return;
     }
     session->sceneEventCallbacks.fetch_add(1, std::memory_order_relaxed);
-    session->sceneEventDispatching = true;
+    struct DispatchingGuard {
+        bool &flag;
+        explicit DispatchingGuard(bool &f) : flag(f) { flag = true; }
+        ~DispatchingGuard() { flag = false; }
+    } dispatchingGuard {session->sceneEventDispatching};
     GuestSceneCalls calls;
     if (session->guestSafeAreaDirty.exchange(false, std::memory_order_acq_rel)) {
         auto *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
@@ -1798,7 +1811,7 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     // without scheduling UIKit's deferred preference/title update pass for offscreen
     // NavigationStack children (e.g. multi-push path.append(contentsOf: [1, 2, 3])).
     bool deferTouchToUpdateLink = false;
-    if (HasPendingGuestTouch()) {
+    if (HasPendingGuestTouch() && hm_touch_queue_len(session->guestTouchQueue) < 4) {
         const uint64_t lastPhase2Ns = session->lastUpdatePhase2Ns.load(std::memory_order_relaxed);
         if (lastPhase2Ns != 0) {
             timespec nowTs {};
@@ -2037,14 +2050,15 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                     session->sceneNeedsFrame.store(true, std::memory_order_release);
                     hm_frame_schedule_arm_settle(session->frameSchedule);
                 } else {
-                    hm_frame_schedule_arm_settle(session->frameSchedule);
                     timespec nowTs {};
                     if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
                         const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
                         const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
-                        timerShouldPaint = (lastNs == 0) || (nowNs > lastNs && (nowNs - lastNs) >= 33000000ULL);
+                        const uint64_t timerMinNs = hm_ca_renderer_is_poisoned() ? 66000000ULL : 33000000ULL;
+                        timerShouldPaint = (lastNs == 0) || (nowNs > lastNs && (nowNs - lastNs) >= timerMinNs);
                     }
                     if (timerShouldPaint) {
+                        hm_frame_schedule_arm_settle(session->frameSchedule);
                         session->sceneNeedsFrame.store(true, std::memory_order_release);
                     }
                 }
@@ -2065,14 +2079,17 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
             if (timerShouldPaint || scheduleActive || needsFrame || bootWarmup || periodicAsyncCheck) {
                 bool recentlyPaintedByUpdateLink = false;
                 const bool isStandaloneMode = !session->fullSimulatorProcess.load(std::memory_order_acquire);
+                const bool cpuFallback = isStandaloneMode && hm_ca_renderer_is_poisoned();
                 if (!needsFrame && !bootWarmup && (isStandaloneMode || session->sceneUpdatePhaseHits[2] > 0)) {
                     timespec nowTs {};
                     if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
                         const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
                         const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
-                        const uint64_t minIntervalNs = isStandaloneMode
-                            ? (scheduleActive ? 8000000ULL : 16000000ULL)
-                            : 10000000ULL;
+                        const uint64_t minIntervalNs = cpuFallback
+                            ? (scheduleActive ? 33000000ULL : 66000000ULL)
+                            : (isStandaloneMode
+                                ? (scheduleActive ? 8000000ULL : 16000000ULL)
+                                : 10000000ULL);
                         recentlyPaintedByUpdateLink = lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < minIntervalNs;
                     }
                 }
@@ -2088,6 +2105,25 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                         (++glesCaThrottle >= 120);
                     if (allowCaPaint) {
                         glesCaThrottle = 0;
+                        // Advance frameSchedule here whenever UIUpdateLink Phase 2 is not
+                        // actively ticking so the settle/touch countdown converges to 0
+                        // instead of keeping 120Hz repaints armed indefinitely.
+                        if (scheduleActive) {
+                            bool updateLinkTicking = false;
+                            if (session->sceneUpdatePhaseHits[2] > 0) {
+                                const uint64_t lastP2 = session->lastUpdatePhase2Ns.load(std::memory_order_relaxed);
+                                if (lastP2 != 0) {
+                                    timespec p2Ts {};
+                                    if (clock_gettime(CLOCK_MONOTONIC, &p2Ts) == 0) {
+                                        const uint64_t p2Now = uint64_t(p2Ts.tv_sec) * 1000000000ULL + p2Ts.tv_nsec;
+                                        updateLinkTicking = p2Now >= lastP2 && (p2Now - lastP2) < 100000000ULL;
+                                    }
+                                }
+                            }
+                            if (!updateLinkTicking) {
+                                (void)hm_frame_schedule_advance_update(session->frameSchedule);
+                            }
+                        }
                         session->sceneNeedsFrame.store(false, std::memory_order_release);
                         session->scenePainting = true;
                         if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);

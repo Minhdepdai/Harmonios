@@ -607,6 +607,17 @@ void *GuestFbsSettingsDisplayConfiguration(void *self, void *sel)
     if (res) return res;
     if (!session.headless.load(std::memory_order_relaxed) &&
         session.fullSimulatorProcess.load(std::memory_order_acquire)) return nullptr;
+    // Do not enter CADisplay/CreateGuestDisplayConfiguration at pre-UI init in standalone
+    // mode before CARenderServer client port / applicationEstablished is ready; doing so
+    // faults at libdispatch (cache+0x2f73d2b8) and siglongjmps out holding QuartzCore's lock.
+    if (!session.fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !session.headless.load(std::memory_order_relaxed) &&
+        !session.applicationEstablished.load(std::memory_order_acquire)) {
+        if (uint64_t cached = session.cachedHostDisplayConfig.load(std::memory_order_acquire)) {
+            return reinterpret_cast<void *>(cached);
+        }
+        return nullptr;
+    }
     GuestSceneCalls calls;
     return EnsureCachedHostDisplayConfiguration(calls);
 }
@@ -621,6 +632,14 @@ void *GuestFbsMonitorMainConfiguration(void *self, void *sel)
     if (res) return res;
     if (!session.headless.load(std::memory_order_relaxed) &&
         session.fullSimulatorProcess.load(std::memory_order_acquire)) return nullptr;
+    if (!session.fullSimulatorProcess.load(std::memory_order_acquire) &&
+        !session.headless.load(std::memory_order_relaxed) &&
+        !session.applicationEstablished.load(std::memory_order_acquire)) {
+        if (uint64_t cached = session.cachedHostDisplayConfig.load(std::memory_order_acquire)) {
+            return reinterpret_cast<void *>(cached);
+        }
+        return nullptr;
+    }
     GuestSceneCalls calls;
     return EnsureCachedHostDisplayConfiguration(calls);
 }

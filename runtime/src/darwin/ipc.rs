@@ -867,7 +867,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         return Some(MachMsgReturn::Success.code());
                     }
                     crate::services::system_service::MachServiceResult::Reply(len) => {
-                        if !has_rcv {
+                        if local == 0 {
                             return Some(MachMsgReturn::Success.code());
                         }
                         if super::xpc::queue_mach_service_reply(
@@ -877,6 +877,11 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             None,
                         ) {
                             service.mach_reply_queued(id);
+                            process.workqueue.machport_message_arrived(&process.ports, local);
+                            process.xpc.notify();
+                            if !has_rcv {
+                                return Some(MachMsgReturn::Success.code());
+                            }
                             let mut receive = TrapFrame {
                                 number: frame.number,
                                 arguments: frame.arguments,
@@ -892,7 +897,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         len,
                         ool,
                     ) => {
-                        if !has_rcv {
+                        if local == 0 {
                             return Some(MachMsgReturn::Success.code());
                         }
                         if super::xpc::queue_mach_service_reply(
@@ -902,6 +907,11 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             Some(ool),
                         ) {
                             service.mach_reply_queued(id);
+                            process.workqueue.machport_message_arrived(&process.ports, local);
+                            process.xpc.notify();
+                            if !has_rcv {
+                                return Some(MachMsgReturn::Success.code());
+                            }
                             let mut receive = TrapFrame {
                                 number: frame.number,
                                 arguments: frame.arguments,

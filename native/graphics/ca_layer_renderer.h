@@ -19,6 +19,8 @@ extern "C" bool hm_ca_renderer_register_default_metal_device();
 extern "C" bool hm_ca_renderer_flush_metal_layers();
 extern "C" void hm_ca_renderer_cleanup_session();
 extern "C" void hm_ca_renderer_abort_current_frame();
+extern "C" bool hm_ca_renderer_is_poisoned();
+extern "C" size_t hm_ca_renderer_restore_standalone_orientation(void *rootLayer);
 extern "C" bool hm_ca_renderer_supports_native_liquid_glass();
 
 struct HmGlassDescriptor {

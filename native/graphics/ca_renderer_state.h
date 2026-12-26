@@ -173,6 +173,7 @@ struct LayerRenderTarget {
     uint32_t width = 0, height = 0, pingPong = 0;
     double logicalWidth = 0, logicalHeight = 0;
     std::atomic<bool> busy {false}, poisoned {false};
+    std::atomic<uint32_t> consecutiveAborts {0};
     std::atomic<uint64_t> rendererCreates {0}, textureCreates {0}, frames {0};
     std::atomic<uint64_t> fencesCreated {0}, fencesReleased {0};
     // Fence of the frame that was rendered last. The next frame waits for
