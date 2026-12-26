@@ -448,10 +448,17 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             } else {
                 None
             };
-        if let Some(routed) = process
-            .mach_hub
-            .try_route_send_with_header(process, a[0], request_size, &[], header_override)
-        {
+        if let Some(routed) = super::xpc::try_handle_standalone_unserviced_firehose(
+            process,
+            a[0],
+            request_size,
+            header_override,
+        )
+        .or_else(|| {
+            process
+                .mach_hub
+                .try_route_send_with_header(process, a[0], request_size, &[], header_override)
+        }) {
             if routed != MachMsgReturn::Success.code() || a[1] & MACH_RCV_MSG == 0 {
                 return Some(routed);
             }

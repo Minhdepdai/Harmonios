@@ -52,13 +52,13 @@ use std::sync::Arc;
 /// checked in that Mach service yet. Whenever a real virtual process checks in
 /// the same name via `MachHub`, `MachHub::lookup_service` takes priority.
 #[derive(Debug)]
-struct KeepAliveMachService {
+pub(crate) struct KeepAliveMachService {
     service_name: &'static str,
     port: AtomicU32,
 }
 
 impl KeepAliveMachService {
-    fn new(service_name: &'static str) -> Self {
+    pub(crate) fn new(service_name: &'static str) -> Self {
         Self {
             service_name,
             port: AtomicU32::new(0),

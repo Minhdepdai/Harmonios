@@ -2231,12 +2231,20 @@ napi_value Init(napi_env env, napi_value exports)
         {"metalRenderProbe", nullptr, MetalRenderProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"caRendererProbe", nullptr, CaRendererProbe, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
-    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    const napi_status defStatus = napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+        "harmonios napi Init: define_properties=%{public}d count=%{public}zu",
+        static_cast<int>(defStatus), sizeof(desc) / sizeof(desc[0]));
     // ArkTS imports HarmonyOS native modules through the default binding.
     // Export the same object there so both native-module conventions work.
     napi_set_named_property(env, exports, "default", exports);
     return exports;
 }
+}
+
+extern "C" __attribute__((visibility("default"))) napi_value hm_harmonios_napi_init(napi_env env, napi_value exports)
+{
+    return Init(env, exports);
 }
 
 static napi_module module = {

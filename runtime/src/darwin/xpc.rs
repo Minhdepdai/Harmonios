@@ -623,9 +623,61 @@ fn unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
     XpcEncoder::build_preferences_unavailable_reply(bytes, port)
 }
 
+pub(super) fn try_handle_standalone_unserviced_firehose(
+    process: &Process,
+    address: u64,
+    size: usize,
+    header_override: Option<[u32; 6]>,
+) -> Option<u32> {
+    if !is_standalone_bootstrap() || size < 24 {
+        return None;
+    }
+    let (remote, msg_id) = match header_override {
+        Some(h) if h[2] != 0 && h[5] != 0 => (h[2], h[5]),
+        _ => {
+            let read = process.copy_in?;
+            let mut header = [0u8; 24];
+            if unsafe { read(process.host_context, address, header.as_mut_ptr(), 24) } != 0 {
+                return None;
+            }
+            (
+                word(&header, 8).unwrap_or(0),
+                word(&header, 20).unwrap_or(0),
+            )
+        }
+    };
+    // Apple `libdispatch` firehose.defs subsystem 11600 (0x2d50..=0x2d5f):
+    // 0x2d50 register, 0x2d51 push_and_wait, 0x2d52 push_async,
+    // 0x2d53 get_logging_prefs, 0x2d54 should_send_strings.
+    // Returning MACH_SEND_INVALID_DEST on `firehose_send_register` (0x2d50)
+    // makes `firehose_client_reconnect` mark `fbh_sendp[*] = MACH_PORT_DEAD`
+    // and give up permanently instead of spinning forever on 0x2d51 retries.
+    if !(0x2d50..=0x2d5f).contains(&msg_id) || remote == 0 {
+        return None;
+    }
+    let info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, remote);
+    if info.contains("holders=[]") || info == "local-only" {
+        static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_ONCE.swap(true, Ordering::AcqRel) {
+            console_line(
+                process,
+                format_args!(
+                    "[TUNE] standalone_firehose_disabled pid={} id=0x{msg_id:x} remote=0x{remote:x}",
+                    process.pid,
+                ),
+            );
+        }
+        return Some(SEND_INVALID_DEST);
+    }
+    None
+}
+
 pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usize) -> Option<u32> {
     if !(24..=1_048_576).contains(&size) {
         return None;
+    }
+    if let Some(res) = try_handle_standalone_unserviced_firehose(process, address, size, None) {
+        return Some(res);
     }
     // Cross-virtual-process (and Simulator Mode intra-process) Mach routing takes priority over local/mock dispatch.
     if let Some(routed) = process.mach_hub.try_route_send(process, address, size, &[]) {
@@ -684,6 +736,7 @@ pub(super) fn queue_mach_service_reply(
 pub(crate) fn queue_mach_notification(process: &Process, port: u32, bytes: &[u8]) -> bool {
     let queued = queue_mach_service_reply(process, port, bytes, None);
     if queued {
+        process.workqueue.machport_message_arrived(&process.ports, port);
         process.xpc.notify();
     }
     queued
@@ -739,6 +792,9 @@ pub(super) fn send_unrouted(
         }
         let _ = address;
         return Some(SEND_INVALID_DEST);
+    }
+    if let Some(res) = try_handle_standalone_unserviced_firehose(process, address, size, None) {
+        return Some(res);
     }
 
     let bootstrap_port = process.bootstrap_port.load(Ordering::Acquire);
@@ -808,9 +864,19 @@ pub(super) fn send_unrouted(
                     .and_then(XpcDecoder::string)
                     .unwrap_or("");
                 let service_port = if !name.is_empty() {
-                    process
+                    let found = process
                         .bootstrap_namespace
-                        .lookup_or_create_port(name, process)
+                        .lookup_or_create_port(name, process);
+                    if found.is_none() && name == "com.apple.bird" {
+                        process.bootstrap_namespace.register_service(
+                            std::sync::Arc::new(crate::services::KeepAliveMachService::new("com.apple.bird")),
+                        );
+                        process
+                            .bootstrap_namespace
+                            .lookup_or_create_port(name, process)
+                    } else {
+                        found
+                    }
                 } else {
                     None
                 };
@@ -846,9 +912,19 @@ pub(super) fn send_unrouted(
                     .and_then(XpcDecoder::string)
                     .unwrap_or("");
                 let service_port = if !name.is_empty() {
-                    process
+                    let found = process
                         .bootstrap_namespace
-                        .lookup_or_create_port(name, process)
+                        .lookup_or_create_port(name, process);
+                    if found.is_none() && name == "com.apple.bird" {
+                        process.bootstrap_namespace.register_service(
+                            std::sync::Arc::new(crate::services::KeepAliveMachService::new("com.apple.bird")),
+                        );
+                        process
+                            .bootstrap_namespace
+                            .lookup_or_create_port(name, process)
+                    } else {
+                        found
+                    }
                 } else {
                     None
                 };
@@ -954,6 +1030,8 @@ pub(super) fn send_unrouted(
                             })
                         });
                         service.mach_reply_queued(id);
+                        process.workqueue.machport_message_arrived(&process.ports, local);
+                        process.xpc.notify();
                     }
                     return Some(0);
                 }
@@ -966,6 +1044,8 @@ pub(super) fn send_unrouted(
                             })
                         });
                         service.mach_reply_queued(id);
+                        process.workqueue.machport_message_arrived(&process.ports, local);
+                        process.xpc.notify();
                     }
                     return Some(0);
                 }
@@ -997,6 +1077,7 @@ pub(super) fn send_unrouted(
                     let _ = process.xpc.with(|buffers| {
                         buffers.push_xpc_reply(local, ReplySender::LocalProcess, &reply_buf[..len])
                     });
+                    process.workqueue.machport_message_arrived(&process.ports, local);
                     process.xpc.notify();
                 }
                 return Some(0);
@@ -1018,6 +1099,7 @@ pub(super) fn send_unrouted(
                                 &reply_buf[..len],
                             )
                         });
+                        process.workqueue.machport_message_arrived(&process.ports, local);
                         process.xpc.notify();
                     }
                     return Some(0);
@@ -1040,6 +1122,7 @@ pub(super) fn send_unrouted(
                     len
                 })
             });
+            process.workqueue.machport_message_arrived(&process.ports, local);
             process.xpc.notify();
         }
         return Some(0);
@@ -1062,6 +1145,10 @@ pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
         .with(|buffers| {
             (0..buffers.local_message_count).any(|index| {
                 let member = buffers.local_message_at(index).port;
+                (direct && member == port)
+                    || (port_set && process.ports.port_set_contains(port, member))
+            }) || (0..buffers.reply_count).any(|index| {
+                let member = buffers.replies[index].port;
                 (direct && member == port)
                     || (port_set && process.ports.port_set_contains(port, member))
             })
@@ -1209,7 +1296,195 @@ pub(super) fn complete_machport_event_with_data(
     if local_delivered {
         return true;
     }
+    if complete_pending_reply_machport_event_with_data(
+        process,
+        event,
+        data_bottom,
+        data_size,
+        data_left.as_deref_mut(),
+    ) {
+        return true;
+    }
     complete_vpm_machport_event_with_data(process, event, data_bottom, data_size, data_left)
+}
+
+fn complete_pending_reply_machport_event_with_data(
+    process: &Process,
+    event: &mut [u8; 72],
+    data_bottom: u64,
+    data_size: u64,
+    mut data_left: Option<&mut u64>,
+) -> bool {
+    let ident = u64::from_le_bytes(event[0..8].try_into().unwrap()) as u32;
+    let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
+    let reg_address = u64::from_le_bytes(event[40..48].try_into().unwrap());
+    let reg_capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    let use_stack_data =
+        reg_address == 0 && reg_capacity == 0 && data_bottom != 0 && data_size > 0;
+    let effective_options = if use_stack_data {
+        options | 0x4 | 0x8 // MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY (XNU ipc_pset.c:1087)
+    } else {
+        options
+    };
+    process
+        .xpc
+        .with(|buffers| {
+            let Some(index) = (0..buffers.reply_count).find(|i| {
+                let member = buffers.replies[*i].port;
+                member == ident || process.ports.port_set_contains(ident, member)
+            }) else {
+                return false;
+            };
+            if options & 2 == 0 {
+                let member = buffers.replies[index].port;
+                event[24..28].fill(0);
+                event[32..40].copy_from_slice(&u64::from(member).to_le_bytes());
+                event[64..72].fill(0);
+                return true;
+            }
+            let length = buffers.replies[index].length;
+            let reply_port_val = buffers.replies[index].port;
+            let trailer = requested_trailer(u64::from(effective_options));
+            let mut result = RCV_TOO_LARGE;
+            let mut received = false;
+            let mut target_address = reg_address;
+            if let Some(trailer) = trailer {
+                let needed = length + trailer;
+                let (addr, cap) = if use_stack_data {
+                    if (needed as u64) <= data_size {
+                        let dst = (data_bottom + data_size - needed as u64) & !7u64;
+                        if dst >= data_bottom {
+                            (dst, needed as u64)
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (reg_address, reg_capacity)
+                };
+                if addr != 0 && cap >= needed as u64 {
+                    target_address = addr;
+                    result = RCV_INVALID_DATA;
+                    if let Some(write) = process.copy_out {
+                        let reply = &mut buffers.replies[index];
+                        let reply_sender = reply.sender;
+                        let reply_ool = reply.out_of_line;
+                        let reply_slice: &mut [u8] = match reply.large_bytes.as_mut() {
+                            Some(v) => v.as_mut_slice(),
+                            None => &mut reply.bytes[..],
+                        };
+                        let mut mappings = [None; 2];
+                        let mut mapping_count = 0;
+                        let mut ool_err = None;
+                        if let Some(payload) = reply_ool {
+                            for segment in payload.segments().iter().flatten() {
+                                match copy_out_of_line(process, write, segment.data.bytes()) {
+                                    Ok(ool_addr) => {
+                                        let field = segment.descriptor_address_offset;
+                                        reply_slice[field..field + 8]
+                                            .copy_from_slice(&ool_addr.to_le_bytes());
+                                        mappings[mapping_count] = Some((field, ool_addr));
+                                        mapping_count += 1;
+                                    }
+                                    Err(err) => {
+                                        ool_err = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = ool_err {
+                            if let Some(deallocate) = process.vm_deallocate {
+                                for (field, ool_addr) in mappings[..mapping_count].iter().flatten()
+                                {
+                                    unsafe {
+                                        deallocate(
+                                            process.host_context,
+                                            *ool_addr,
+                                            GUEST_PAGE_SIZE,
+                                        );
+                                    }
+                                    reply_slice[*field..*field + 8].fill(0);
+                                }
+                            }
+                            result = err;
+                        } else {
+                            reply_slice[12..16].copy_from_slice(&reply_port_val.to_le_bytes());
+                            encode_trailer(process, reply_slice, length, trailer, reply_sender);
+                            if unsafe {
+                                write(
+                                    process.host_context,
+                                    addr,
+                                    reply_slice.as_ptr(),
+                                    length + trailer,
+                                )
+                            } == 0
+                            {
+                                if matches!(
+                                    reply_sender,
+                                    ReplySender::LocalProcess | ReplySender::Kernel
+                                ) && word(reply_slice, 20) == Some(0x9d8c)
+                                {
+                                    process
+                                        .core_animation_reply_deliveries
+                                        .fetch_add(1, Ordering::AcqRel);
+                                }
+                                result = 0;
+                                received = true;
+                            } else if let Some(deallocate) = process.vm_deallocate {
+                                for (field, ool_addr) in mappings[..mapping_count].iter().flatten()
+                                {
+                                    unsafe {
+                                        deallocate(
+                                            process.host_context,
+                                            *ool_addr,
+                                            GUEST_PAGE_SIZE,
+                                        );
+                                    }
+                                    reply_slice[*field..*field + 8].fill(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                result = RCV_INVALID_DATA;
+            }
+            let size = if received {
+                length + trailer.unwrap()
+            } else if result == RCV_TOO_LARGE {
+                length
+            } else {
+                0
+            };
+            let port = if result == RCV_TOO_LARGE && effective_options & 8 != 0 {
+                reply_port_val
+            } else {
+                0
+            };
+            if use_stack_data {
+                if received {
+                    event[40..48].copy_from_slice(&target_address.to_le_bytes());
+                    if let Some(left) = data_left.as_deref_mut() {
+                        *left = target_address - data_bottom;
+                    }
+                } else {
+                    event[40..48].fill(0);
+                }
+            }
+            event[24..28].copy_from_slice(&result.to_le_bytes());
+            event[32..40].copy_from_slice(&u64::from(port).to_le_bytes());
+            event[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+            event[56..64].fill(0);
+            event[64..72].fill(0);
+            if received || result == RCV_INVALID_DATA || result == RCV_BODY_VM_SPACE {
+                buffers.remove_reply(index);
+            }
+            true
+        })
+        .unwrap_or(false)
 }
 
 fn complete_vpm_machport_event_with_data(
@@ -2814,7 +3089,7 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             }
             return Some(RCV_INVALID_DATA);
         }
-        if matches!(reply_sender, ReplySender::LocalProcess)
+        if matches!(reply_sender, ReplySender::LocalProcess | ReplySender::Kernel)
             && word(reply_slice, 20) == Some(0x9d8c)
         {
             process
@@ -4559,5 +4834,91 @@ mod tests {
             .flatten()
             .expect("recorded connection owner");
         assert_eq!(looked_up.name(), "com.apple.timed.xpc");
+    }
+
+    #[test]
+    fn standalone_firehose_subsystem_returns_send_invalid_dest() {
+        let mut process = Process::new(77, 1, 99);
+        let mut memory = [0u8; 256];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let logd_port = process
+            .bootstrap_namespace
+            .lookup_or_create_port("com.apple.logd", &process)
+            .expect("logd port");
+
+        for msg_id in [0x2d50u32, 0x2d51, 0x2d52, 0x2d53, 0x2d54] {
+            memory.fill(0);
+            put(&mut memory, 0, 0x8000_0013);
+            put(&mut memory, 4, 64);
+            put(&mut memory, 8, logd_port);
+            put(&mut memory, 12, 0);
+            put(&mut memory, 20, msg_id);
+            let res = try_handle_standalone_unserviced_firehose(&process, 0, 64, None);
+            assert_eq!(
+                res,
+                Some(SEND_INVALID_DEST),
+                "firehose msg_id=0x{msg_id:x} must return MACH_SEND_INVALID_DEST"
+            );
+            let hdr_override = [0x8000_0013, 64, logd_port, 0, 0, msg_id];
+            assert_eq!(
+                try_handle_standalone_unserviced_firehose(&process, 0, 64, Some(hdr_override)),
+                Some(SEND_INVALID_DEST)
+            );
+        }
+
+        // Non-firehose message IDs must not be intercepted.
+        let non_firehose = [0x13, 32, logd_port, 0, 0, 0x1000_0000];
+        assert_eq!(
+            try_handle_standalone_unserviced_firehose(&process, 0, 32, Some(non_firehose)),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_xpc_reply_delivers_via_evfilt_machport_stack_data() {
+        let mut process = Process::new(78, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let reply_port = process.ports.construct(0x10).unwrap();
+
+        let mut msg = [0u8; 64];
+        put(&mut msg, 0, 0x1200);
+        put(&mut msg, 4, 64);
+        put(&mut msg, 12, reply_port);
+        put(&mut msg, 20, 0x2000_0000);
+        msg[60..64].copy_from_slice(b"OKAY");
+        assert_eq!(
+            process
+                .xpc
+                .with(|b| b.push_xpc_reply(reply_port, ReplySender::LocalProcess, &msg)),
+            Some(true)
+        );
+        assert!(local_message_waiting(&process, reply_port));
+
+        let mut event = [0u8; 72];
+        event[0..8].copy_from_slice(&u64::from(reply_port).to_le_bytes());
+        // MACH_RCV_MSG (2) | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT = 3)
+        event[24..28].copy_from_slice(&((3u32 << 24) | 2u32).to_le_bytes());
+        let mut left = 2048u64;
+        assert!(complete_machport_event_with_data(
+            &process,
+            &mut event,
+            1024,
+            2048,
+            Some(&mut left),
+        ));
+        let res = u32::from_le_bytes(event[24..28].try_into().unwrap());
+        let delivered_addr = u64::from_le_bytes(event[40..48].try_into().unwrap()) as usize;
+        let delivered_size = u64::from_le_bytes(event[48..56].try_into().unwrap()) as usize;
+        assert_eq!(res, 0);
+        assert_eq!(delivered_size, 64 + 52);
+        assert!((1024..3072).contains(&delivered_addr));
+        assert_eq!(left, (delivered_addr - 1024) as u64);
+        assert_eq!(&memory[delivered_addr + 60..delivered_addr + 64], b"OKAY");
+        assert!(!local_message_waiting(&process, reply_port));
     }
 }

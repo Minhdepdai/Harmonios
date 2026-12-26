@@ -403,10 +403,32 @@ napi_value Load(napi_env env, napi_callback_info info)
         g_simTouchFn.store(reinterpret_cast<SimTouchCFn>(sym), std::memory_order_release);
     }
     napi_value exports;
-    if (napi_load_module_with_info(env, HM_RUNTIME_LIBRARY_NAME, HM_RUNTIME_MODULE_PATH, &exports) != napi_ok) {
+    const napi_status loadStatus = napi_load_module_with_info(env, HM_RUNTIME_LIBRARY_NAME, HM_RUNTIME_MODULE_PATH, &exports);
+    if (loadStatus != napi_ok) {
         napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded from hmruntime HSP"); return nullptr;
     }
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Loaded shared runtime HSP after cache and target preload");
+    napi_valuetype exportsType = napi_undefined;
+    napi_typeof(env, exports, &exportsType);
+    bool hasVulkanPreflight = false;
+    if (exportsType == napi_object) {
+        napi_has_named_property(env, exports, "vulkanPreflight", &hasVulkanPreflight);
+    }
+    if (!hasVulkanPreflight) {
+        using NapiInitFn = napi_value (*)(napi_env, napi_value);
+        if (auto *initFn = reinterpret_cast<NapiInitFn>(dlsym(runtimeHandle, "hm_harmonios_napi_init"))) {
+            napi_value nativeExports = nullptr;
+            if (napi_create_object(env, &nativeExports) == napi_ok && nativeExports) {
+                exports = initFn(env, nativeExports);
+                napi_typeof(env, exports, &exportsType);
+                if (exportsType == napi_object) {
+                    napi_has_named_property(env, exports, "vulkanPreflight", &hasVulkanPreflight);
+                }
+            }
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+        "Loaded shared runtime HSP after cache and target preload: type=%{public}d hasVulkanPreflight=%{public}d",
+        static_cast<int>(exportsType), hasVulkanPreflight ? 1 : 0);
     if (mode) {
         if (!sessionDescriptor) {napi_throw_error(env,nullptr,"Session requires an application target");return nullptr;}
         napi_value loaded,descriptor;

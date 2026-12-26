@@ -1121,7 +1121,10 @@ impl State {
                 registration
                     .flags
                     .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
-            } else if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+            } else if ident != 0
+                && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                    || super::xpc::local_message_waiting(process, ident))
+            {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
@@ -1913,8 +1916,13 @@ fn dispatch_changes(
                     super::xpc::console_line(
                         process,
                         format_args!(
-                            "VPM kevent machport ERR: pid={} wl=0x{:x} port=0x{:x} flags=0x{:x} err={}",
-                            process.pid, frame.arguments[0], note.ident, note.flags, err
+                            "VPM kevent machport ERR: pid={} wl=0x{:x} port=0x{:x} flags=0x{:x} err={} ptype={:?}",
+                            process.pid,
+                            frame.arguments[0],
+                            note.ident,
+                            note.flags,
+                            err,
+                            process.ports.port_type(note.ident as u32)
                         ),
                     );
                 }
@@ -2335,7 +2343,10 @@ impl State {
                 registration
                     .flags
                     .fetch_or(u32::from(EV_DISABLE), Ordering::Release);
-            } else if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+            } else if ident != 0
+                && (process.vpm_inbox.has_pending_for(&process.ports, ident)
+                    || super::xpc::local_message_waiting(process, ident))
+            {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
